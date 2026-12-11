@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- astroreduce app icon: a 60s mission-patch badge. Sky disc with an
+       orbit and a star 'satellite', period racing stripes, and three
+       stacked frame footprints for reduction / stacking. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#262a2f"/>
+      <stop offset="1" stop-color="#0e0f11"/>
+    </linearGradient>
+    <radialGradient id="sky" cx="0.42" cy="0.36" r="0.75">
+      <stop offset="0" stop-color="#24262b"/>
+      <stop offset="0.7" stop-color="#121316"/>
+      <stop offset="1" stop-color="#0b0c0e"/>
+    </radialGradient>
+  </defs>
+
+  <!-- tile -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#tile)"/>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="none" stroke="#3a3f46" stroke-width="6"/>
+
+  <!-- patch rim -->
+  <circle cx="512" cy="512" r="372" fill="#e8702a"/>
+  <circle cx="512" cy="512" r="350" fill="#ece3cf"/>
+  <circle cx="512" cy="512" r="330" fill="url(#sky)"/>
+
+  <!-- racing stripes: circle segments (Qt's SVG renderer has no clipPath) -->
+    <path d="M 370.7 810.2 L 842.0 515.7 A 330 330 0 0 1 836.2 573.5 L 425.2 830.4 A 330 330 0 0 1 370.7 810.2 Z" fill="#e8702a"/>
+    <path d="M 447.1 835.6 L 831.3 595.5 A 330 330 0 0 1 803.2 667.3 L 523.9 841.8 A 330 330 0 0 1 447.1 835.6 Z" fill="#f4b13e"/>
+    <path d="M 559.2 838.6 L 784.8 697.6 A 330 330 0 0 1 559.2 838.6 Z" fill="#ece3cf"/>
+  <!-- background stars -->
+  <g fill="#ece3cf">
+    <circle cx="300" cy="330" r="7"/>
+    <circle cx="390" cy="250" r="4.5"/>
+    <circle cx="640" cy="260" r="5"/>
+    <circle cx="720" cy="400" r="4"/>
+    <circle cx="270" cy="470" r="4"/>
+    <circle cx="455" cy="360" r="3.5"/>
+    <circle cx="760" cy="560" r="5"/>
+  </g>
+
+  <!-- stacked frame footprints -->
+  <g transform="rotate(-12 512 512)" stroke="#ece3cf" stroke-width="10" stroke-linejoin="round">
+    <rect x="388" y="404" width="220" height="160" fill="#e8702a" fill-opacity="0.22"/>
+    <rect x="414" y="430" width="220" height="160" fill="#e8702a" fill-opacity="0.32"/>
+    <rect x="440" y="456" width="220" height="160" fill="#f4b13e" fill-opacity="0.45"/>
+  </g>
+
+  <!-- orbit: back half behind the frames is skipped, front half on top -->
+  <g transform="rotate(-20 512 512)" fill="none" stroke-linecap="round">
+    <path d="M 82 512 A 430 132 0 0 0 942 512" stroke="#0e0f11" stroke-width="30"/>
+    <path d="M 82 512 A 430 132 0 0 0 942 512" stroke="#e8702a" stroke-width="16"/>
+    <path d="M 82 512 A 430 132 0 0 1 942 512" stroke="#e8702a" stroke-width="10" stroke-opacity="0.55" stroke-dasharray="2 26"/>
+  </g>
+
+  <!-- the 'satellite': a four-point star riding the orbit -->
+  <g transform="translate(786 342)">
+    <path d="M 0 -78 L 15 -15 L 78 0 L 15 15 L 0 78 L -15 15 L -78 0 L -15 -15 Z" fill="#f4b13e" stroke="#0e0f11" stroke-width="6" stroke-linejoin="round"/>
+    <circle r="13" fill="#ece3cf"/>
+  </g>
+</svg>

@@ -1,0 +1,18 @@
+name: QHY600M Pro
+file_prefix: qhy  # start of the archive files (qhy_*.fits); also of the master files
+sensor: Sony IMX455
+pixel_size: 3.76
+bit_depth: 16
+# e-/ADU, not the camera's GAIN setting: QHY datasheet, readout mode 1
+# ('High Gain 16BIT') at GAIN = 56 (0.355 at 55, 0.301 at 60)
+gain: 0.33
+rgb: false
+size:
+  rows: 6422
+  cols: 9600
+overscan:
+  rows: [0, 6388]
+  cols: [0, 10]
+crop:
+  rows: [0, 6388]
+  cols: [24, null]

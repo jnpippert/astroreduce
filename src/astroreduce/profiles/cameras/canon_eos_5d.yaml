@@ -1,0 +1,16 @@
+name: Canon EOS 5D
+file_prefix: c5d  # start of the archive files (c5d_*.fits); also of the master files
+sensor: null
+pixel_size: null
+bit_depth: null
+gain: null
+rgb: false
+size:
+  rows: null
+  cols: null
+overscan:
+  rows: null
+  cols: null
+crop:
+  rows: null
+  cols: null

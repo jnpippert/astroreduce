@@ -1,0 +1,16 @@
+name: null
+file_prefix: null  # start of the archive files, e.g. qhy for qhy_*.fits; also of the master files
+sensor: null
+pixel_size: null
+bit_depth: null
+gain: null  # e-/ADU (not the camera's GAIN setting)
+rgb: false
+size:
+  rows: null
+  cols: null
+overscan:
+  rows: null
+  cols: null
+crop:
+  rows: null
+  cols: null

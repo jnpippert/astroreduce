@@ -1,0 +1,271 @@
+# astroreduce
+
+Desktop app (PySide6) for reducing astronomical images: an archive database,
+calibration masters, hot-pixel and satellite masks, astrometry (SExtractor +
+SCAMP) and stacking (SWarp). The reduction itself is done with
+[astropype](https://github.com/jnpippert/astropype); satellites are masked in
+[maskfits](https://github.com/jnpippert/maskfits).
+
+## Installation
+
+```bash
+pip install astroreduce        # pulls astropype and maskfits from PyPI
+```
+
+SExtractor, SCAMP and SWarp are separate programs and must be on the PATH.
+
+## Development
+
+astroreduce, astropype and maskfits side by side, all editable in one
+environment, so changes in any of them show up at once:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ../astropype -e ../maskfits -e ".[dev]"
+pytest            # runs in parallel via pytest-xdist (-n auto)
+pytest -n 0       # serial, for debugging
+```
+
+GUI tests run headless (`QT_QPA_PLATFORM=offscreen`) through pytest-qt.
+
+## Usage
+
+```bash
+astroreduce
+```
+
+### Selection
+
+The **Selection** step decides which light frames are loaded into the pipeline,
+straight from the database: pick a target, then a filter and exposure time it
+was observed with (each with frame count and total exposure), and tick the
+nights to include. The run's `config.yaml` gets the target, filter, exposure
+time, nights and the list of light files (`lights`). The queries behind it are
+in `astroreduce.archive` (`observed_objects`, `observed_filters`,
+`observed_exptimes`, `observed_nights`, `select_light_frames`).
+
+### Running the pipeline
+
+**Run Pipeline** creates `<location>/<object>_<filter>_<date>_V<n>/` with the
+run's `config.yaml` and runs the one pipeline script on it,
+`src/astroreduce/pipeline.sh`: basic reduction (Python), astrometry (SExtractor
++ SCAMP), stack (SWarp) - every setting comes from `config.yaml`. Its
+output scrolls in the log panel; the status bar shows the current step; the
+stack (or the first reduced frame) opens in the preview when it is done.
+Re-run a work directory from a terminal (the log's first lines give the exact
+command):
+
+```bash
+bash src/astroreduce/pipeline.sh <work dir> --python .venv/bin/python
+```
+
+Options: `--nproc N`, `--no-reduction` (redo astrometry and stack on the
+existing `reduced/`), `--no-wcs`, `--no-coadd`; `--help` lists them.
+Everything the script prints (every step, also the later external tools) is
+appended to `<work dir>.log` in the work directory (e.g.
+`m15_r_20261210_V1/m15_r_20261210_V1.log`), together with the app's
+start and end messages. In the log panel, warnings are orange, errors red and
+finished steps green.
+The file browser lists every file; clicking a FITS image opens it, clicking a
+text file (`.head`, `quality.txt`, the log, `config.yaml`, …) shows it.
+Right-click in the file browser: **Inspect header** (of `.ldac` catalogues too), **Copy** / **Paste** (also
+with the Finder), **Rename…**, **Delete…** (to the Trash); cmd/shift-click selects
+several. Deleting or renaming archive frames updates the database to match.
+Pipeline frames keep the path and name of their archive original in the header
+(`ORIGPATH`, `ORIGFILE`); when you delete them, **Delete from archive** (unticked
+by default) also moves those originals to the Trash and out of the database.
+
+The file browser switches to the run's directory; its **Work** and **Master**
+buttons jump back to it (the latest run, also after a restart) or to the
+master-file directory. The pipeline location is remembered too.
+
+**❚❚** next to Run pauses a running pipeline (everything the script started is
+stopped) and **▶** continues it. The lamp at the top right shows the state:
+STANDBY (teal), RUNNING (blinking green), PAUSED (amber).
+
+**Cores** (next to the tmp options, remembered between sessions) sets how
+many worker processes the reduction uses (`nproc` in `config.yaml`; from a
+terminal `python -m astroreduce.pipeline config.yaml -p 8` overrides it). Each
+worker holds a few full frames in memory, ~250 MB each for the QHY600.
+
+The script's first step is the basic reduction, `python -m astroreduce.pipeline
+config.yaml` (after autoreduce.py):
+
+1. master bias from the database's bias frames (coldest first, up to 20)
+2. master dark with the lights' exposure time, bias subtracted
+3. master flat per light night from the closest night with sky flats in the
+   filter (or the night set in the Flat tab), bias subtracted, scaled with 2D
+   sky models and normalised; flats with a median outside 1000–60000 ADU
+   (empty or saturated) are left out
+4. lights: overscan, crop, − bias, − dark, ÷ flat, 180° rotation of frames
+   taken after a meridian flip (`TRACK = 1`)
+
+Archive frames are copied, never changed. Every frame gets the Overscan and
+Crop regions of the camera profile; masters are combined with the method of
+the Bias/Dark/Flat tab (default kappa-sigma clipping, κ = 3, 5 iterations;
+or median, mean) and 3×3
+median filtered. A step that is switched off or has no frames is skipped with
+a warning. Masters go to `~/.astroreduce/master/` (change it in **Settings ▸
+Preferences**; `qhy_masterbias.fits`,
+`qhy_masterdark_<t>s.fits`, `qhy_masterflat_<filter>_<night>.fits`: every
+master starts with the camera profile's `file_prefix`, the prefix of its
+archive files, so several cameras can share the folder), next to the
+database, and are reused by later runs (in any pipeline location) made with the same settings. The reduced lights end up in
+`reduced/`, the log in `<work dir>.log`; intermediate files in `tmp/` are
+removed unless **Delete tmp files** is off.
+
+The second step, when the **WCS** tab is ticked (remembered), is the astrometric
+solution, `astromatic/wcs.sh` (after qhyreduce's wcs.sh). SCAMP alone computes
+the WCS:
+
+1. SExtractor: a FITS_LDAC catalogue per reduced frame → `astrometry/<frame>.ldac`
+2. SCAMP: one solution for all frames against Gaia DR3 → `astrometry/<frame>.head`
+3. `python -m astroreduce.astrometry`: the solution replaces each frame's
+   telescope WCS (with SCAMP's distortion terms), plus `SEEING` (median stellar
+   FWHM, arcsec), `EPSILON` (median ellipticity) and `NSOURCES` (stars,
+   CLASS_STAR > 0.8); a table of all frames goes to `astrometry/quality.txt`
+
+The configs (`sex.conf`, `sex.param`, `default.nnw`, `scamp.conf`,
+`swarp.conf`) exist once, in `src/astroreduce/astromatic/`: every run uses
+them (no copies per run), so edit them there. The app's settings (cores,
+VizieR server, resampling, ...) are passed as command-line options.
+SCAMP's check plots (`scamp.conf` CHECKPLOT_*) go into `astrometry/` when
+SCAMP is built with PLplot. The tools are found
+on the PATH and in `~/.local/bin`, `/opt/homebrew/bin`.
+
+**Reference stars** (Gaia DR3; same positions as EDR3, and the VizieR mirrors
+only serve DR3), in this order:
+
+1. the cache `~/.astroreduce/refcat/` (change it in **Settings ▸ Preferences**):
+   a catalogue that covers the field → SCAMP reads the file, no network;
+2. otherwise SCAMP downloads the stars itself: from the **VizieR server**
+   chosen in the WCS tab (default Strasbourg), else from the next mirror that
+   answers (CfA, IDIA, NAOJ, China-VO); the catalogue is kept in the cache.
+   Each server gets a quick test request first (up to 60 s), so dead ones are
+   skipped. Set `ASTROPYPE_VIZIER_SERVERS=host1,host2` to replace the mirror
+   list (empty = only the chosen server).
+
+SCAMP must be 2.15.1 or newer to use the mirrors: older versions send no
+User-Agent, which IDIA rejects. The SCAMP in `~/.local/bin` is built from
+source with PLplot, so its check plots (`fgroups_1.png`, `distort_1.png`,
+`astr_referror2d_1.png`, ...) land in `astrometry/`.
+
+**Check** in the WCS tab tells whether SCAMP can download stars from the chosen server. From a
+terminal:
+
+```bash
+python -m astroreduce.refcat check --all
+```
+
+### Resampling and stacking (SWarp)
+
+Tick **Resampling** to stack the frames after the WCS step: SWarp
+(`astromatic/swarp.sh`, config `astromatic/swarp.conf`) resamples every frame
+SCAMP solved onto one grid and combines them into
+`coadd/<work dir>.fits` plus its weight map `coadd/<work dir>.weight.fits`.
+Frames SCAMP could not solve are left out (with the WCS step off, all frames
+are stacked with the telescope's WCS). When the run finishes, the stack opens.
+
+- **RA / Dec**: centre of the stack; empty = the centre of all frames.
+- **Image Size**: in pixels; `auto` = everything the frames cover.
+- **Resampling Method**: LANCZOS3 (default), LANCZOS2/4, BILINEAR, NEAREST.
+- **Combine**: MEDIAN (default), AVERAGE, WEIGHTED, CLIPPED, MIN, MAX, SUM.
+
+SWarp and SCAMP use the **Cores** setting; SExtractor runs on one thread
+(more only bring the ATLAS warning, not speed). The resampled single frames
+(`coadd/resampled/`) are kept only when *Delete tmp files* is off.
+
+### Hot Pixel menu
+
+Hot pixels sit at fixed places on the sensor, so they stay in every dark and
+in the master dark. Subtracting the master dark removes only their mean
+signal; their extra noise and flicker remain, so they are masked instead.
+
+- **Create Mask…** lists the darks in the database. The longest darks are
+  selected by default, because hot pixels stand out most in them. The selected
+  darks are combined into a temporary master (median by default, so a cosmic
+  ray in one dark is not taken for a hot pixel). A pixel more than **kappa**
+  robust sigma above the median of its **box** × box neighbourhood is hot.
+  **Cold pixels** (that far below) can be masked too. The mask is saved in
+  `<master dir>/<prefix>_hotpixel.fits` (`qhy_hotpixel.fits`; a new mask
+  replaces the old one) and, with *Use this mask in the pipeline* ticked,
+  becomes the current mask. Made with `python -m astropype.hotpixel`, which
+  also runs on its own.
+- **Set Mask…** picks an existing mask; **No Mask** clears it;
+  **Show Current Mask** opens it in the viewer.
+
+A run uses the current mask when *Hot Pixel Mask* is ticked in the **Mask**
+tab (see below). The mask has the full raw size (no overscan, no crop) and is 1 for good
+pixels and 0 for hot pixels. The pipeline copies it as
+`<frame>.weight.fits` next to every light right after renaming, then crops
+and rotates (TRACK = 1) it together with the light, giving
+`reduced/<frame>.weight.fits`. SExtractor (`-WEIGHT_TYPE MAP_WEIGHT`) and
+SWarp use these weight maps, so masked pixels never enter the catalogues or
+the stack, while the pixel values of the frames stay untouched.
+
+The mask header records the darks, exposure time, temperature, readout
+mode, gain setting, kappa and the number of masked pixels. A mask fits only
+the temperature and gain setting it was made with.
+
+### Mask tab
+
+What goes into the weight maps `reduced/<frame>.weight.fits` that SExtractor
+and SWarp use (tab off: no weight maps):
+
+- **Hot Pixel Mask**: the Hot Pixel menu's mask (its name is shown below
+  the box), copied for every light right after renaming, as above. A run
+  with this ticked but no mask is refused.
+- **Mask Satellites**: after the reduction, the pipeline opens
+  [maskfits](https://github.com/jnpippert/maskfits) in satellite mode on all
+  reduced frames and waits. Draw over satellite trails (or anything else to
+  leave out) and **quick export** (Ctrl+S) the mask of each such frame, then
+  close maskfits. Each exported mask (`mask_<frame>.fits`, 1 = keep,
+  0 = masked) is multiplied onto its frame's weight map and moved to
+  `masks/`; frames without a mask keep their weight map. Without *Hot Pixel
+  Mask* the weight maps start as 1 everywhere. maskfits is looked up on the
+  PATH and in the usual install places (shown in the tab). The run then goes
+  on with the WCS and the stack. `pipeline.sh --no-mask` skips maskfits on a
+  rerun.
+
+### Image preview
+
+- Scroll to zoom, drag to pan, **double-click** to reset zoom and pan. The target
+  (`OBJECT`) is shown at the right of the bar above the image.
+- Images open with the **Auto** stretch (as in N.I.N.A.): black point at median − 2.8 × 1.4826 MAD,
+  white point at the maximum, and a midtones transfer function that puts the sky
+  background at 20 % grey (Cuts ▸ Auto (`A`), Scale ▸ Auto). With other cuts the Auto
+  stretch still keeps the background at 20 %.
+- **Smooth** (Gaussian σ in px, NaN-safe) and **Bin** (N×N block mean) in the
+  row above the image change only the display; they stay on while you browse
+  to the next frame, and the pixel read-out keeps showing original pixel
+  coordinates.
+- **Color** menu: Grayscale, Viridis, Inferno, Midas Rainbow (banded, shows
+  isophotes) and IsoPy (22–27 mag/arcsec² from the header's ZP and pixel
+  scale, with an optional BG keyword), plus **Invert Colormap** (`I`). Leaving
+  IsoPy restores your previous cuts. These are ported from maskfits.
+
+### Database menu
+
+- **Update** (Ctrl+U) — scans the archive (`YYYYMMDD/qhy_*.fits`) for new nights and adds
+  them to the database, including each frame's sky footprint (centre + 4 corners).
+  Runs in the background; existing databases get footprints back-filled. The
+  median of the whole frame is measured for every frame. **All-zero frames** (failed
+  readouts) are never added: they are deleted from the archive, also ones already
+  in the database. Afterwards
+  the union outline of each target (overall and per filter) is traced and saved next
+  to the database as `<database>_fields.pkl`, so the sky map never redoes it.
+- **Inspect** (Ctrl+I) — filterable table of all frames plus a per-target summary.
+  Double-click a frame to open it in the viewer. **Delete…** (or Del, or right-click)
+  removes the selected frames from the database; tick **Delete from archive** to
+  also move the files to the Trash. Deleted frames are not added again by Update.
+- **Plot** (Ctrl+P) — Mollweide all-sky map of observed targets coloured by total exposure,
+  one footprint outline per target (the union of its frames), with an exposure-depth
+  map of the selected field built from the stored footprints.
+  **Sky survey** puts a real sky image underneath (HiPS surveys from the CDS
+  hips2fits service, as Stellarium/Aladin use them: DSS2 colour, Mellinger, 2MASS):
+  an all-sky image for wide views and a sharp cutout of the visible region when
+  zoomed in, so you can see how much of an object your footprints cover. Images are
+  downloaded once, in the background, and kept in `~/.astroreduce/hips`; without
+  a network connection the map works as before.
+- **Locations…** — archive directory and database file (remembered between sessions).

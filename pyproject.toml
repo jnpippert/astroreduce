@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astroreduce"
+version = "0.0.1"
+description = "Desktop app for reducing astronomical images, built on astropype."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+    { name = "jnpippert", email = "pippertjanniklas@gmail.com" },
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "astropype",
+    "maskfits",
+    "pyside6",
+    "matplotlib",
+    "pyyaml",
+    "contourpy",
+    "pandas",
+    "numpy",
+    "scipy",
+    "astropy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-qt", "pytest-xdist"]
+
+[project.scripts]
+astroreduce = "astroreduce.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+astroreduce = ["resources/*", "pipeline.sh", "astromatic/*", "profiles/*/*.yaml", "profiles/.templates/*.yaml"]
+
+[project.urls]
+Homepage = "https://github.com/jnpippert/astroreduce"
+Issues = "https://github.com/jnpippert/astroreduce/issues"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# run in parallel worker processes (pytest-xdist); use -n 0 to debug serially
+addopts = "-n auto"
+qt_api = "pyside6"
