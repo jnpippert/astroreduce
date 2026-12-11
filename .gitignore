@@ -21,3 +21,6 @@ archive/
 
 # sample images (too large for git)
 /images/
+
+# editor settings
+.vscode/
