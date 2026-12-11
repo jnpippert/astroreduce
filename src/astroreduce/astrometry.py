@@ -1,7 +1,8 @@
 """Astrometric solution (WCS) results of SExtractor + SCAMP, see astromatic/wcs.sh.
 
 ``python -m astroreduce.astrometry --catalogs astrometry reduced/*.fits`` writes the
-SCAMP solution (``astrometry/<name>.head``) into every frame's header and adds image
+SCAMP solution (``astrometry/<name>.head``) into every frame's header (and into its
+weight map ``<name>.weight.fits``, if there is one) and adds image
 quality keywords measured on the stars of its SExtractor catalogue
 (``astrometry/<name>.ldac``): SEEING, EPSILON and NSOURCES. A table of all frames
 goes to ``astrometry/quality.txt``.
@@ -10,6 +11,7 @@ Replaces qhyreduce's update_header.py (+ ldactoasc, awk and gethead)."""
 
 from __future__ import annotations
 
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -17,6 +19,7 @@ from pathlib import Path
 import numpy as np
 from astropy.io import fits
 
+from astropype.hotpixel import weight_name
 from astropype.logger import logger
 
 __all__ = [
@@ -30,9 +33,24 @@ ASTROMATIC_DIR = Path(__file__).parent / "astromatic"
 # CLASS_STAR above which a source counts as a star for SEEING/EPSILON/NSOURCES
 STAR_CLASS = 0.8
 
-# WCS keywords of the telescope's initial solution, replaced by SCAMP's
-_WCS_PREFIXES = ("CTYPE", "CUNIT", "CRVAL", "CRPIX", "CD1_", "CD2_", "CDELT", "CROTA", "PC1_", "PC2_", "PV1_", "PV2_")
-_WCS_KEYS = ("EQUINOX", "RADESYS", "RADECSYS", "LONPOLE", "LATPOLE", "WCSAXES", "A_ORDER", "B_ORDER")
+# every WCS keyword of an earlier solution (the telescope's, another solver's
+# or an earlier SCAMP run), all removed before SCAMP's solution is written:
+# axis keys (also alternate WCS, e.g. CTYPE1A), CD/PC/PV/PS matrices and
+# terms, SIP distortion (A_p_q, B_p_q, AP_p_q, BP_p_q, *_ORDER, *_DMAX)
+_WCS_PATTERN = re.compile(
+    r"(CTYPE|CUNIT|CRVAL|CRPIX|CDELT|CROTA|CRDER|CSYER)\d+[A-Z]?"
+    r"|(CD|PC|PV|PS)\d+_\d+[A-Z]?"
+    r"|(A|B|AP|BP)_(\d+_\d+|ORDER|DMAX)"
+    r"|(WCSAXES|WCSNAME|LONPOLE|LATPOLE|RESTFRQ|RESTWAV)[A-Z]?"
+)
+_WCS_KEYS = ("EQUINOX", "EPOCH", "RADESYS", "RADECSYS")
+# the other keywords SCAMP writes (astrometric/photometric fit), from an earlier run
+_SCAMP_KEYS = (
+    "FGROUPNO", "ASTIRMS1", "ASTIRMS2", "ASTRRMS1", "ASTRRMS2", "ASTINST",
+    "FLXSCALE", "MAGZEROP", "PHOTIRMS", "PHOTINST", "PHOTLINK",
+)
+# keywords of a .head that do not belong into a frame's header
+_SKIP_KEYS = ("COMMENT", "HISTORY", "", "END", "EXTNAME")
 _PROGRESS = "##PROGRESS"
 # header keyword marking a frame whose WCS SCAMP solved (swarp.sh stacks only those)
 SOLVED_KEY = "WCSSCAMP"
@@ -47,22 +65,25 @@ def read_scamp_head(path) -> fits.Header:
 
 
 def _is_wcs_key(key: str) -> bool:
-    return key.startswith(_WCS_PREFIXES) or key in _WCS_KEYS
+    return key in _WCS_KEYS or key in _SCAMP_KEYS or _WCS_PATTERN.fullmatch(key) is not None
 
 
 def apply_wcs(header: fits.Header, solution: fits.Header) -> fits.Header:
-    """Replace the WCS of `header` by SCAMP's `solution` (all its keywords,
-    without its COMMENT/HISTORY lines)."""
-    for key in [k for k in header if _is_wcs_key(k)]:
+    """Replace the WCS of `header` by SCAMP's `solution`: every keyword of an
+    earlier WCS is removed first, then all of the solution's are written
+    (without its COMMENT/HISTORY lines and its empty EXTNAME)."""
+    for key in {k for k in header if _is_wcs_key(k)}:
         header.remove(key, remove_all=True)
+    if header.get("EXTNAME", None) == "" and header.comments["EXTNAME"] == "TABLE NAME":
+        header.remove("EXTNAME")  # SCAMP's, written by an earlier version of this
     for card in solution.cards:
-        if card.keyword in ("COMMENT", "HISTORY", "", "END"):
+        if card.keyword in _SKIP_KEYS:
             continue
         header[card.keyword] = (card.value, card.comment)
     if header.get("FLXSCALE") == 0:  # SCAMP without SOLVE_PHOTOM: "not computed"
         header["FLXSCALE"] = (1.0, "Flux scale (not solved: SCAMP SOLVE_PHOTOM N)")
     header[SOLVED_KEY] = (True, "WCS solved by SExtractor + SCAMP")
-    header.add_history("WCS solved by SExtractor + SCAMP (astropype)")
+    header.add_history("WCS solved by SExtractor + SCAMP (astroreduce)")
     return header
 
 
@@ -98,7 +119,9 @@ def write_quality(header: fits.Header, values: dict) -> fits.Header:
 
 
 def solve_headers(files: list, catalog_dir, progress: bool = False) -> dict:
-    """Write SCAMP's solution and the quality keywords into every frame.
+    """Write SCAMP's solution and the quality keywords into every frame, and
+    the same solution into its weight map (``<frame>.weight.fits``), so that
+    one has the frame's WCS too.
 
     Returns
     -------
@@ -120,7 +143,11 @@ def solve_headers(files: list, catalog_dir, progress: bool = False) -> dict:
                 solved.append(file)
                 rms = [solution.get(k) for k in ("ASTRRMS1", "ASTRRMS2")]
                 rms = "" if None in rms else f", rms {rms[0] * 3600:.2f}\" x {rms[1] * 3600:.2f}\" vs. reference"
-                logger.info(f"writing {head.name} into {file.name}{rms}")
+                weight = weight_name(file)
+                if weight.exists():
+                    with fits.open(weight, mode="update") as weight_hdul:
+                        apply_wcs(weight_hdul[0].header, solution)
+                logger.info(f"writing {head.name} into {file.name}{' (+ weight map)' if weight.exists() else ''}{rms}")
             else:
                 unsolved.append(file)
                 logger.warning(f"no WCS solution for {file.name} ({head.name} missing)")

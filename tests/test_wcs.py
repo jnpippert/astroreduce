@@ -23,7 +23,7 @@ from astroreduce import astrometry, refcat
 from astroreduce.pipeline import PIPELINE_SH, command, shell_settings
 from astropy.coordinates import SkyCoord
 
-from conftest import write_frame
+from conftest import NX, NY, write_frame
 
 WCS_SH = astrometry.ASTROMATIC_DIR / "wcs.sh"
 SOLVED_RA = 23.4612345
@@ -236,6 +236,33 @@ def test_read_scamp_head_and_apply(tmp_path):
     assert "PV2_5" not in header and "RADECSYS" not in header
     assert header["CTYPE1"] == "RA---TAN" and header["PV1_1"] == pytest.approx(1.0003)
     assert "COMMENT" not in header
+
+
+def test_old_wcs_is_removed_and_weight_maps_get_the_solution(tmp_path):
+    frame = write_frame(tmp_path / "reduced" / "m33_r_qhy_20261202_001.fits")
+    old = {"PV2_5": 0.1, "RADECSYS": "FK5", "A_ORDER": 2, "A_1_1": 1e-6, "B_0_2": 2e-6, "AP_ORDER": 2,
+           "BP_1_0": 3e-6, "WCSNAME": "astrometry.net", "CTYPE1A": "RA---TAN", "PC1_1": 1.0,
+           "FLXSCALE": 0.5, "PHOTLINK": True}  # another solver's WCS, an earlier SCAMP fit
+    with fits.open(frame, mode="update") as hdul:
+        hdul[0].header.update(old)
+        header = hdul[0].header.copy()
+    weight = frame.with_name(frame.stem + ".weight.fits")
+    fits.writeto(weight, np.ones((NY, NX), dtype=np.uint8), header)  # the staged light's header
+    catalogs = tmp_path / "astrometry"
+    catalogs.mkdir()
+    (catalogs / f"{frame.stem}.head").write_bytes(
+        (SCAMP_HEAD.format(ra=SOLVED_RA).replace("END", "EXTNAME = '' / TABLE NAME\nEND")).encode())
+    write_ldac(catalogs / f"{frame.stem}.ldac")
+    for _ in range(2):  # a rerun leaves the same header
+        assert astrometry.solve_headers([frame], catalogs)["solved"] == [frame]
+    for path in (frame, weight):
+        result = fits.getheader(path)
+        assert not [k for k in old if k in result], path.name  # none of the old WCS left
+        assert result["CRVAL1"] == pytest.approx(SOLVED_RA) and result[astrometry.SOLVED_KEY]
+        assert "EXTNAME" not in result
+        assert len([k for k in result if k == "CRVAL1"]) == 1
+    assert "SEEING" in fits.getheader(frame) and "SEEING" not in fits.getheader(weight)
+    assert fits.getdata(weight).dtype == np.uint8
 
 
 def test_quality_of_a_catalogue(tmp_path):
