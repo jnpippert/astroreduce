@@ -20,4 +20,4 @@ archive/
 .claude/settings.local.json
 
 # sample images (too large for git)
-images/
+/images/
