@@ -21,7 +21,7 @@ from .core import (
     save,
     update,
 )
-from .fields import ALL_FILTERS, FIELD_COLUMNS, field_footprints, fields_for_filter, fields_path, load_fields, mean_position, save_fields, union_outline
+from .fields import ALL_FILTERS, FIELD_COLUMNS, field_footprints, fields_for_filter, fields_path, load_fields, mean_position, near_target, save_fields, union_outline
 from .footprint import CORNER_DEC, CORNER_RA, FOOTPRINT_COLUMNS, compute_footprint, depth_map, gnomonic
 from .query import (
     light_frames,
@@ -81,6 +81,7 @@ __all__ = [
     "load_fields",
     "save_fields",
     "mean_position",
+    "near_target",
     "union_outline",
     "select",
     "extract",

@@ -119,3 +119,33 @@ def test_stale_sidecar_is_rebuilt(populated_db):
     # and the rebuilt sidecar is used next time
     cached = database.load_fields(populated_db, rebuild=False)
     assert cached[["object", "filter", "frames"]].equals(fields[["object", "filter", "frames"]])
+
+
+def test_far_off_frame_is_left_out_of_the_outline(populated_db):
+    """One m33 frame with a wrong position (RA/Dec 0, 107 deg away) used to
+    stretch the outline past MAX_HALF_SIZE, so m33 lost its footprint."""
+    df = database.load(populated_db)
+    lights = df[(df["object"] == "m33") & (df["filter"] == "r")].index
+    bad = lights[0]
+    shift = {"ra": 0.0, "dec": 0.0, **{f"ra{i}": [0.2, 359.8, 359.8, 0.2][i - 1] for i in range(1, 5)},
+             **{f"dec{i}": [-0.1, -0.1, 0.1, 0.1][i - 1] for i in range(1, 5)}}
+    for column, value in shift.items():
+        df.at[bad, column] = value
+    fields = database.field_footprints(df).set_index(["object", "filter"])
+    for key in [("m33", database.ALL_FILTERS), ("m33", "r")]:
+        assert fields.loc[key, "outline"], key  # still has an outline
+        assert fields.loc[key, "dec"] == pytest.approx(30.66, abs=0.5)  # around m33, not pulled south
+    assert fields.loc[("m33", database.ALL_FILTERS), "frames"] == 4
+    assert fields.loc[("m33", "r"), "frames"] == 2
+
+
+def test_update_clears_stored_zero_footprints(populated_db, archive):
+    df = database.load(populated_db)
+    bad = df.index[df["object"] == "m33"][0]
+    df.loc[bad, ["ra", "dec"]] = [359.99996, 0.00004]  # as stored for the RA/Dec-0 frames
+    database.save(df, populated_db)
+    database.update(populated_db, archive.root)
+    df = database.load(populated_db)
+    # the header has a real position, so the footprint is filled in again
+    assert df.at[bad, "dec"] == pytest.approx(30.66, abs=0.5)
+    assert not ((df["dec"].abs() < 0.01) & ((df["ra"] < 0.01) | (df["ra"] > 359.99))).any()

@@ -228,6 +228,21 @@ def test_reference_curves_stay_on_sky():
     assert dec.max() == pytest.approx(23.44, abs=0.01)
 
 
+def test_target_map_leaves_out_far_off_frames(qtbot, populated_db):
+    """A frame stored at RA/Dec 0 (no position in its header) must not show
+    up in, or stretch, the target's exposure map."""
+    df = database.load(populated_db)
+    bad = df.index[df["object"] == "m33"][0]
+    df.loc[bad, database.FOOTPRINT_COLUMNS] = [359.99996, 0.00004, 0.2, 359.8, 359.8, 0.2, -0.1, -0.1, 0.1, 0.1]
+    database.save(df, populated_db)
+    window = SkyPlotWindow(populated_db)
+    qtbot.addWidget(window)
+    window._draw_field("m33")
+    ax = window.field_figure.axes[0]
+    assert "4 FRAMES" in ax.texts[0].get_text()
+    assert max(abs(v) for v in ax.get_ylim()) < 120  # arcmin: the m33 field, not 30 deg of sky
+
+
 def test_sky_plot_fields_and_selection(qtbot, populated_db):
     window = SkyPlotWindow(populated_db)
     qtbot.addWidget(window)

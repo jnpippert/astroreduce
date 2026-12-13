@@ -48,6 +48,8 @@ def _from_wcs(header: Header, nx: int, ny: int) -> np.ndarray | None:
         wcs = WCS(header, naxis=2)
     if not wcs.has_celestial:
         return None
+    if np.all(wcs.wcs.crval[:2] == 0):
+        return None  # RA = Dec = 0: no position was written, not a real pointing
     world = wcs.all_pix2world(_pixel_points(nx, ny), 1)
     if not np.all(np.isfinite(world)):
         return None
@@ -64,6 +66,8 @@ def _from_pointing(header: Header, nx: int, ny: int) -> np.ndarray | None:
         scale = float(header["PXSCALE"]) / 3600.0
     except (KeyError, TypeError, ValueError):
         return None
+    if ra0 == 0 and dec0 == 0:
+        return None  # no position was written, not a real pointing
     pix = _pixel_points(nx, ny)
     xi = -(pix[:, 0] - (nx + 1) / 2) * scale  # RA increases to the left (east)
     eta = (pix[:, 1] - (ny + 1) / 2) * scale
@@ -73,7 +77,9 @@ def _from_pointing(header: Header, nx: int, ny: int) -> np.ndarray | None:
 
 def compute_footprint(header: Header) -> dict | None:
     """Centre and corner coordinates (degrees) of a frame, or None when the
-    header carries neither a celestial WCS nor a telescope pointing.
+    header carries neither a celestial WCS nor a telescope pointing. A WCS
+    or pointing of exactly RA = Dec = 0 counts as missing: the capture
+    software writes that when it got no position from the mount.
 
     Returns a dict with keys ``ra``, ``dec`` (centre) and ``ra1..ra4``,
     ``dec1..dec4`` (corners, counter-clockwise starting at pixel (1, 1))."""

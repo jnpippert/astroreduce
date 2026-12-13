@@ -91,3 +91,15 @@ def test_depth_map_skips_nan_corners():
     corners = np.full((1, 4), np.nan)
     depth, _, _ = depth_map(corners, corners, np.array([1.0]), 0.0, 0.0, half_size=1.0, npix=20)
     assert not depth.any()
+
+
+def test_zero_position_counts_as_missing():
+    # the capture software writes RA = Dec = 0 when the mount gave no position
+    assert compute_footprint(make_header(ra=0.0, dec=0.0)) is None
+    assert compute_footprint(make_header(ra=0.0, dec=0.0, wcs=False)) is None
+    # a zero WCS still falls back to a real telescope pointing
+    header = make_header(ra=0.0, dec=0.0)
+    header["RA"], header["DE"] = 50.0 / 15.0, 35.0
+    assert compute_footprint(header)["dec"] == pytest.approx(35.0, abs=1e-6)
+    # only exactly 0/0 is treated as missing
+    assert compute_footprint(make_header(ra=0.0, dec=0.5)) is not None

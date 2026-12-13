@@ -29,6 +29,7 @@ __all__ = [
     "ALL_FILTERS",
     "FIELD_COLUMNS",
     "mean_position",
+    "near_target",
     "union_outline",
     "field_footprints",
     "fields_path",
@@ -40,7 +41,11 @@ __all__ = [
 ALL_FILTERS = ""  # `filter` value of the all-filters row of each target
 FIELD_COLUMNS = ["object", "filter", "frames", "exposure", "ra", "dec", "outline"]
 MAX_HALF_SIZE = 40.0  # deg; beyond this the tangent plane is too distorted
-_VERSION = 1
+# frames whose centre is further than this from the target's median position
+# are left out of its outline (a wrong position in the header, e.g. RA/Dec 0),
+# so one bad frame cannot stretch the outline past MAX_HALF_SIZE and lose it
+MAX_OFFSET = 5.0  # deg
+_VERSION = 2  # 2: outliers left out of the outlines
 
 
 def mean_position(ra_deg, dec_deg) -> tuple[float, float]:
@@ -180,6 +185,24 @@ def union_outline(corners_ra, corners_dec, ra0=None, dec0=None, npix: int = 400)
 # ------------------------------------------------------------------- fields
 
 
+def _unit_vectors(ra_deg, dec_deg) -> np.ndarray:
+    ra, dec = np.radians(ra_deg), np.radians(dec_deg)
+    return np.column_stack([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)])
+
+
+def near_target(group: pd.DataFrame, max_offset: float = MAX_OFFSET) -> pd.Series:
+    """True for the frames within ``max_offset`` degrees of the group's
+    median position (median of the unit vectors: robust to a few wrong
+    positions, and safe across RA = 0)."""
+    vectors = _unit_vectors(group["ra"].to_numpy(dtype=float), group["dec"].to_numpy(dtype=float))
+    centre = np.median(vectors, axis=0)
+    norm = np.linalg.norm(centre)
+    if norm == 0:
+        return pd.Series(True, index=group.index)
+    cos_offset = vectors @ (centre / norm)
+    return pd.Series(cos_offset >= np.cos(np.radians(max_offset)), index=group.index)
+
+
 def _lights(dataframe: pd.DataFrame) -> pd.DataFrame:
     from .core import frame_types  # local import: core imports this module
 
@@ -209,6 +232,14 @@ def field_footprints(dataframe: pd.DataFrame) -> pd.DataFrame:
     frames = _lights(dataframe)
     rows = []
     for name, group in frames.groupby("object"):
+        near = near_target(group)
+        if not near.all():
+            far = group.loc[~near, "filename"].tolist()
+            logger.warning(
+                f"database: {len(far)} {name} frames are more than {MAX_OFFSET:g} deg from the target"
+                f" and left out of its footprint: {', '.join(far[:5])}{' ...' if len(far) > 5 else ''}"
+            )
+            group = group[near]
         rows.append(_field_row(name, ALL_FILTERS, group))
         if group["filter"].nunique() > 1:
             for filt, sub in group.groupby("filter"):

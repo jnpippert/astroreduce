@@ -284,6 +284,22 @@ def _backfill(
     return filled
 
 
+NULL_POSITION_TOLERANCE = 0.01  # deg
+
+
+def _clear_null_footprints(dataframe: DataFrame) -> int:
+    """Footprints stored at RA = Dec = 0 come from headers without a real
+    position (see compute_footprint); set them back to NaN. Returns how many
+    rows were cleared."""
+    ra, dec = dataframe["ra"], dataframe["dec"]
+    null = (dec.abs() < NULL_POSITION_TOLERANCE) & (
+        (ra < NULL_POSITION_TOLERANCE) | (ra > 360.0 - NULL_POSITION_TOLERANCE)
+    )
+    if null.any():
+        dataframe.loc[null, FOOTPRINT_COLUMNS] = np.nan
+    return int(null.sum())
+
+
 def _missing_medians(dataframe: DataFrame) -> pd.Index:
     """Rows whose median is missing (NaN) or 0: light frames ingested before
     every frame got a median, frames whose median could not be read, and
@@ -473,6 +489,10 @@ def _update(database: Path, archive: Path, *, backfill, progress, should_stop) -
         save(dataframe, database)
         if stopped():
             return summary
+
+    if backfill and (cleared := _clear_null_footprints(dataframe)):
+        logger.info(f"database: removed {cleared} footprints at RA = Dec = 0 (no position in the header)")
+        save(dataframe, database)
 
     if backfill and dataframe["ra"].isna().any():
         summary["backfilled"] = _backfill(dataframe, progress, should_stop)

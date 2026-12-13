@@ -805,6 +805,11 @@ class SkyPlotWindow(QMainWindow):
         fig.clear()
         frames = self._current_frames()
         frames = frames[frames["object"] == name] if name else frames.iloc[0:0]
+        # frames without a position, or with one far from the target (a wrong
+        # header), are left out like in the target's outline
+        frames = frames.dropna(subset=database.FOOTPRINT_COLUMNS)
+        if not frames.empty:
+            frames = frames[database.near_target(frames)]
         if frames.empty:
             ax = fig.add_subplot(111)
             ax.set_axis_off()
