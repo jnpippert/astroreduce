@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-DEFAULT_DATABASE = Path.home() / ".astroreduce" / "qhy_database.pkl"
+DEFAULT_DATABASE = Path.home() / ".astroreduce" / "database.pkl"
 
 
 class DatabaseSettings:

@@ -50,7 +50,18 @@ def test_save_is_atomic(db_path):
 def test_update_ingests_archive(archive, db_path):
     summary = database.update(db_path, archive.root)
     df = database.load(db_path)
+    skipped = summary.pop("skipped")
     assert summary == {"nights": 3, "added": 22, "backfilled": 0, "medians": 0, "blank": 0, "stopped": False}
+    # the five skipped qhy frames (TOI, focus, bias_manual, filter slot, test);
+    # files that are not qhy*.fits are clutter and not reported
+    assert sorted(Path(p).name for p in skipped) == [
+        "qhy_20261202220000.fits",
+        "qhy_20261202220100.fits",
+        "qhy_20261202220200.fits",
+        "qhy_20261202220300.fits",
+        "qhy_20261204200000.fits",
+    ]
+    assert all(Path(p).exists() for p in skipped)  # the update itself deletes nothing
     assert len(df) == 23  # 22 frames + 1 placeholder for the empty night
 
     frames = database.observations(df)

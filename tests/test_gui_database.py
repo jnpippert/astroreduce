@@ -1,5 +1,7 @@
 """GUI tests for the Database menu windows (offscreen, via pytest-qt)."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PySide6.QtCore import QSettings, Qt
@@ -65,6 +67,66 @@ def test_update_dialog_runs_in_worker_thread(qtbot, archive, db_path):
     assert "22 frames" in dialog.current_label.text()
     assert dialog.close_btn.isEnabled()
     qtbot.waitUntil(lambda: not dialog.is_running())
+
+
+def test_update_dialog_deletes_skipped_frames(qtbot, archive, db_path, fake_trash, monkeypatch):
+    dialog = UpdateDialog(db_path, archive.root)
+    qtbot.addWidget(dialog)
+    with qtbot.waitSignal(dialog.databaseChanged, timeout=30000):
+        dialog.start()
+    qtbot.waitUntil(lambda: not dialog.is_running())
+    assert "5 frames skipped" in dialog.current_label.text()
+    assert not dialog.delete_skipped_btn.isHidden()
+    skipped = list(dialog._skipped)
+
+    monkeypatch.setattr(dialog, "_ask_delete_skipped", lambda: [])
+    dialog.delete_skipped_btn.click()  # cancelled: nothing happens
+    assert all(Path(p).exists() for p in skipped)
+
+    keep, delete = skipped[0], skipped[1:]  # one frame unticked
+    monkeypatch.setattr(dialog, "_ask_delete_skipped", lambda: delete)
+    dialog.delete_skipped_btn.click()
+    assert Path(keep).exists() and not any(Path(p).exists() for p in delete)
+    assert sorted(f.name for f in fake_trash.iterdir()) == sorted(Path(p).name for p in delete)
+    assert "4 skipped frames moved to the Trash" in dialog.current_label.text()
+    # the unticked frame is still on offer
+    assert dialog._skipped == [keep] and dialog.delete_skipped_btn.isEnabled()
+    # frames in the database are untouched
+    assert len(database.observations(database.load(db_path))) == 22
+
+
+def test_delete_skipped_dialog_lists_headers_all_ticked(qtbot, archive, db_path):
+    from astroreduce.database.delete_skipped_dialog import DeleteSkippedDialog
+
+    skipped = database.update(db_path, archive.root)["skipped"]
+    dialog = DeleteSkippedDialog(skipped)
+    qtbot.addWidget(dialog)
+    rows = {
+        dialog.table.item(r, 0).text(): [dialog.table.item(r, c).text() for c in (1, 2, 3)]
+        for r in range(dialog.table.rowCount())
+    }
+    assert rows["qhy_20261202220000.fits"] == ["TOI7525", "r", "30 s"]
+    assert rows["qhy_20261202220300.fits"] == ["m15", "Slot5", "30 s"]
+    assert dialog.selected_paths == skipped
+    assert dialog.delete_btn.text() == "Delete 5 Frames" and dialog.delete_btn.isEnabled()
+
+    dialog.set_checked(skipped[0], False)
+    assert dialog.selected_paths == skipped[1:]
+    assert dialog.count_label.text() == "4 of 5 ticked"
+
+    dialog.untick_all_btn.click()
+    assert dialog.selected_paths == [] and not dialog.delete_btn.isEnabled()
+    dialog.tick_all_btn.click()
+    assert dialog.selected_paths == skipped
+
+
+def test_update_dialog_without_skipped_frames_offers_no_delete(qtbot, populated_db, archive):
+    dialog = UpdateDialog(populated_db, archive.root)  # nothing new to ingest
+    qtbot.addWidget(dialog)
+    with qtbot.waitSignal(dialog.databaseChanged, timeout=30000):
+        dialog.start()
+    qtbot.waitUntil(lambda: not dialog.is_running())
+    assert dialog.delete_skipped_btn.isHidden()
 
 
 def test_update_dialog_abort(qtbot, archive, db_path):

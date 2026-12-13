@@ -119,7 +119,7 @@ def dark_db(tmp_path, darks):
         target.write_bytes(dark.read_bytes())
     for i in range(3):
         _write(root, f"0800{i:02d}", _dark(seed=10 + i) / 5, obj="dark_pipeline", filt="O", exptime=60, wcs=False)
-    db = tmp_path / "db" / "qhy_database.pkl"
+    db = tmp_path / "db" / "database.pkl"
     database.update(db, root)
     return db
 

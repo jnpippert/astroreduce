@@ -57,7 +57,7 @@ def run_setup(tmp_path):
         _write(root, f"2000{i:02d}", _frame(DARK + light * VIGNETTE), track="1" if i == 2 else "0", obj="m15", filt="r", exptime=60)
         for i in range(3)
     ]
-    db = tmp_path / "db" / "qhy_database.pkl"
+    db = tmp_path / "db" / "database.pkl"
     database.update(db, root)
     location = tmp_path / "runs"
     config = {

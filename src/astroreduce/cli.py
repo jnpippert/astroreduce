@@ -10,6 +10,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _set_windows_app_id(app_id: str) -> None:
+    """Give the process its own AppUserModelID on Windows.
+
+    Without one, Windows groups the window under python.exe and the taskbar
+    shows the Python icon instead of the one set with setWindowIcon.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except (AttributeError, OSError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     args = build_parser().parse_args(argv)
@@ -21,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     from .theme import apply_theme
 
     set_app_name("astroreduce")  # menu bar title on macOS instead of "Python"
+    _set_windows_app_id("astroreduce")  # taskbar shows our icon, not python.exe's
     app = QApplication(sys.argv[:1])
     app.setApplicationName("astroreduce")
     app.setOrganizationName("astroreduce")

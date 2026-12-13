@@ -110,7 +110,7 @@ def archive(tmp_path) -> Archive:
 
 @pytest.fixture
 def db_path(tmp_path) -> Path:
-    return tmp_path / "db" / "qhy_database.pkl"
+    return tmp_path / "db" / "database.pkl"
 
 
 @pytest.fixture

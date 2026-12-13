@@ -46,7 +46,7 @@ BLACKLIST = ["qhy_20240312163001.fits"]
 
 # Frames whose OBJECT contains any of these are never ingested (pointing
 # models, tests, focus runs, bright-star and exoplanet targets).
-EXCLUDED_SUBSTRINGS = ["pm", "test", "foc", "hd", "toi", "tic", "hip"]
+EXCLUDED_SUBSTRINGS = ["pm", "test", "foc", "hd", "toi", "tic", "hip","bestfoc"]
 
 # Only these OBJECT names count as bias / dark frames; any other object
 # containing "bias" / "dark" (e.g. "bias_manual") is skipped. Older nights
@@ -84,7 +84,7 @@ def _empty() -> DataFrame:
 
 
 def create(
-    __name: Path = Path("qhy_database.pkl"), overwrite: bool = False, omit: bool = True
+    __name: Path = Path("database.pkl"), overwrite: bool = False, omit: bool = True
 ) -> Path:
     """Write an empty database to ``__name``.
 
@@ -149,7 +149,7 @@ def _header_extras(header: fits.Header) -> dict:
 def frame_median(file: Path) -> float:
     """Median of the whole frame (NaN if it cannot be read)."""
     try:
-        return float(np.median(fits.getdata(file)))
+        return float(np.median(fits.getdata(file, memmap=False)))
     except Exception as exc:
         logger.warning(f"database: cannot measure the median of {Path(file).name}: {exc}")
         return np.nan
@@ -158,7 +158,7 @@ def frame_median(file: Path) -> float:
 def is_blank(file: Path) -> bool:
     """True if every pixel of the frame is 0 (a failed readout)."""
     try:
-        return not np.any(fits.getdata(file))
+        return not np.any(fits.getdata(file, memmap=False))
     except Exception:
         return False
 
@@ -208,7 +208,7 @@ def _ingest(file: Path, date: pd.Timestamp) -> dict | str | None:
         return None
 
     try:
-        data = fits.getdata(file)
+        data = fits.getdata(file, memmap=False)
     except Exception as exc:
         logger.warning(f"database: cannot read the data of {filename}: {exc}")
         return None
@@ -303,7 +303,7 @@ def _backfill_medians(dataframe, rows, progress, should_stop) -> tuple[int, list
         if progress:
             progress(n, len(rows), f"median {filepath.name}")
         try:
-            data = fits.getdata(filepath)
+            data = fits.getdata(filepath, memmap=False)
         except Exception:
             continue  # unreadable: stays NaN, tried again next update
         if not np.any(data):
@@ -430,7 +430,9 @@ def update(
 
     Returns
     -------
-    summary : dict with ``nights``, ``added``, ``backfilled``, ``stopped``.
+    summary : dict with ``nights``, ``added``, ``backfilled``, ``medians``,
+        ``blank``, ``skipped`` (paths of frames in the new nights that were not
+        ingested) and ``stopped``.
     """
     database = Path(__database)
     summary = _update(database, Path(__archivepath), backfill=backfill, progress=progress, should_stop=should_stop)
@@ -451,7 +453,9 @@ def _update(database: Path, archive: Path, *, backfill, progress, should_stop) -
         raise FileNotFoundError(f"Archive path {archive} does not exist.")
     create(database)
     dataframe = load(database)
-    summary = {"nights": 0, "added": 0, "backfilled": 0, "medians": 0, "blank": 0, "stopped": False}
+    # "skipped": paths of frames in the newly added nights that were not
+    # ingested (excluded, unreadable, ...); the GUI offers to delete them
+    summary = {"nights": 0, "added": 0, "backfilled": 0, "medians": 0, "blank": 0, "skipped": [], "stopped": False}
 
     def stopped() -> bool:
         if should_stop and should_stop():
@@ -502,7 +506,7 @@ def _update(database: Path, archive: Path, *, backfill, progress, should_stop) -
     for night, files in files_per_night.items():
         date = pd.Timestamp(night)
         logger.info(f"database: adding observations from {night} ({len(files)} files)")
-        rows = []
+        rows, skipped = [], []
         for file in files:
             if stopped():
                 logger.info(f"database: update stopped, {night} not saved")
@@ -513,12 +517,15 @@ def _update(database: Path, archive: Path, *, backfill, progress, should_stop) -
             done += 1
             if row is BLANK:
                 summary["blank"] += 1
-            elif row is not None:
+            elif row is None:
+                skipped.append(str(file))
+            else:
                 rows.append(row)
         dataframe = _append_rows(dataframe, rows or [_placeholder(date)])
         save(dataframe, database)
         summary["nights"] += 1
         summary["added"] += len(rows)
+        summary["skipped"] += skipped
         logger.info(f"database: {night} -> {len(rows)} frames added")
 
     if progress:

@@ -8,6 +8,8 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout
 
 from astroreduce import archive as database
+from astroreduce import files
+from astroreduce.database.delete_skipped_dialog import DeleteSkippedDialog
 from astropype.logger import logger
 
 
@@ -75,12 +77,18 @@ class UpdateDialog(QDialog):
 
         self.stop_btn = QPushButton("Abort")
         self.stop_btn.clicked.connect(self._on_stop)
+        # offered once the update is done, only if it skipped any frames
+        self.delete_skipped_btn = QPushButton("Delete Skipped Frames…")
+        self.delete_skipped_btn.setVisible(False)
+        self.delete_skipped_btn.clicked.connect(self._on_delete_skipped)
+        self._skipped: list[str] = []
         self.close_btn = QPushButton("Close")
         self.close_btn.setEnabled(False)
         self.close_btn.clicked.connect(self.accept)
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
+        buttons.addWidget(self.delete_skipped_btn)
         buttons.addWidget(self.stop_btn)
         buttons.addWidget(self.close_btn)
 
@@ -144,9 +152,45 @@ class UpdateDialog(QDialog):
             parts.append(f"{summary['medians']} medians measured")
         if summary.get("blank"):
             parts.append(f"{summary['blank']} all-zero frames deleted from the archive")
+        self._skipped = list(summary.get("skipped", []))
+        if self._skipped:
+            parts.append(f"{len(self._skipped)} frames skipped (not in the database)")
         if summary["stopped"]:
             parts.append("aborted")
         self._done("Complete:\n" + "\n".join(f"·  {part}" for part in parts))
+        self.delete_skipped_btn.setVisible(bool(self._skipped))
+
+    def _ask_delete_skipped(self) -> list[str]:
+        """The frames ticked in the confirmation table; [] if cancelled."""
+        dialog = DeleteSkippedDialog(self._skipped, self)
+        if dialog.exec() != QDialog.Accepted:
+            return []
+        return dialog.selected_paths
+
+    def _on_delete_skipped(self):
+        if not self._skipped:
+            return
+        chosen = self._ask_delete_skipped()
+        if not chosen:
+            return
+        moved, errors = [], []
+        for path in chosen:
+            try:
+                files.move_to_trash(path)
+                moved.append(path)
+            except OSError as exc:
+                errors.append(f"{Path(path).name}: {exc}")
+        logger.info(f"database: moved {len(moved)} skipped frames from the archive to the Trash")
+        for error in errors:
+            logger.warning(f"database: could not delete skipped frame {error}")
+        # unticked (and failed) frames stay on offer
+        self._skipped = [p for p in self._skipped if p not in set(moved)]
+        self.delete_skipped_btn.setEnabled(bool(self._skipped))
+        text = self.current_label.text() + f"\n·  {len(moved)} skipped frames moved to the Trash"
+        if errors:
+            text += f" ({len(errors)} could not be moved, see the console)"
+        self.current_label.setText(text)
+        self.adjustSize()
 
     def _on_failed(self, message: str):
         self._done(f"Failed: {message}")
