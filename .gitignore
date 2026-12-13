@@ -15,7 +15,7 @@ htmlcov/
 .DS_Store
 
 # raw data and run output: never in git
-archive/
+*.fits
 *.log
 .claude/settings.local.json
 
