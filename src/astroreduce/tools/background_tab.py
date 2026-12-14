@@ -7,14 +7,25 @@ the resampled frames (astroreduce.background), in one of two modes:
   median of all frames, so a target that fills the frame cancels; maskfits
   opens on that median to mask the sources for its own background, once.
   Or against a reference file: another night's median
-  (<run>/background/reference.fits) on the same grid, so the nights match.
+  (<run>/background/reference.fits) on the same grid, so the nights match;
+  its night's source mask (source_mask.fits next to it) is reused then.
 - Per frame: maskfits opens on the first resampled frame, and each frame's
   background is fitted to its pixels outside that source mask."""
 
 from pathlib import Path
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QWidget,
+)
 
 from ..background import DEFAULT_MODE, MODES
 from ..theme import TEXT_DIM
@@ -23,6 +34,7 @@ from .base import CollapsibleSection
 ENABLED_KEY = "pipeline/background_enabled"
 MODE_KEY = "pipeline/background_mode"
 REFERENCE_KEY = "pipeline/background_reference"
+REUSE_MASK_KEY = "pipeline/background_reuse_mask"
 BACKGROUND_DEFAULT_ENABLED = False
 
 NOTES = {
@@ -77,9 +89,17 @@ class BackgroundTab(CollapsibleSection):
         row.addWidget(browse)
         self.reference_row = QWidget()
         self.reference_row.setLayout(row)
+        self.reuse_mask_check = QCheckBox("Reuse its source mask")
+        self.reuse_mask_check.setChecked(self._settings.value(REUSE_MASK_KEY, True, type=bool))
+        self.reuse_mask_check.setToolTip(
+            "Take the source mask of the reference's night (source_mask.fits next to the reference file) "
+            "instead of drawing one in maskfits.\nWithout one there, maskfits opens as usual.")
+        self.reuse_mask_check.toggled.connect(lambda on: self._settings.setValue(REUSE_MASK_KEY, on))
+        self.reference_edit.textChanged.connect(self._update_reuse)
         form = QFormLayout()
         form.addRow("Mode", self.mode_combo)
         form.addRow("Reference", self.reference_row)
+        form.addRow("", self.reuse_mask_check)
         self._form = form
         self.body_layout.addLayout(form)
 
@@ -108,9 +128,15 @@ class BackgroundTab(CollapsibleSection):
         self._settings.setValue(MODE_KEY, self.mode())
         self.note.setText(NOTES[self.mode()])
         self._form.setRowVisible(self.reference_row, self.mode() == "relative")
+        self._update_reuse()
+
+    def _update_reuse(self, *_):
+        self._form.setRowVisible(self.reuse_mask_check, self.mode() == "relative")
+        self.reuse_mask_check.setEnabled(bool(self.reference()))
 
     def settings(self) -> dict:
         out = {"mode": self.mode()}
         if self.reference():
             out["reference"] = self.reference()
+            out["reuse_mask"] = self.reuse_mask_check.isChecked()
         return out

@@ -16,7 +16,9 @@ The Background step of the pipeline (between Resampling and Coadd), on
    background pixels (source mask 1 and resampled weight > 0) are reduced to
    medians of ``BLOCK`` x ``BLOCK`` blocks, and a polynomial in x and y of the
    chosen order is fitted to them with sigma clipping: order 0 a constant,
-   order 1 a linear gradient. The accepted models go into
+   order 1 a linear gradient (in any direction: c1 x + c2 y), orders 2 to
+   ``MAX_ORDER`` all terms x^i y^j with i + j up to the order (curved
+   backgrounds). The accepted models go into
    ``background/models.yaml``.
 3. **subtract**: each frame's model is subtracted from it (where its weight
    is > 0), in place; ``BKGSUB = T`` in the header keeps a rerun from
@@ -48,7 +50,9 @@ frame: the frames are matched to each other, not to empty sky.
 
 The model uses coordinates relative to the frame centre, scaled to -1..1 at
 the edges: coefficient 0 is the level at the centre, coefficients 1 and 2 (a
-linear gradient) the change from the centre to the right and the top edge.
+linear gradient) the change from the centre to the right and the top edge;
+together a gradient of some strength towards an angle (``BackgroundModel.
+slope``; for higher orders the slope at the centre).
 
 Command line (what pipeline.sh runs)::
 
@@ -68,6 +72,7 @@ reference background) without the window.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shutil
 import sys
@@ -85,7 +90,7 @@ from astropype.logger import logger
 from .masking import find_mask
 
 __all__ = [
-    "BLOCK", "ORDERS", "MODES", "AUTO_ENV", "SUBTRACTED_KEY", "BackgroundModel", "Blocks", "source_mask_for",
+    "BLOCK", "ORDERS", "MAX_ORDER", "MODES", "AUTO_ENV", "SUBTRACTED_KEY", "BackgroundModel", "Blocks", "source_mask_for",
     "coverage", "background_pixels", "binned", "block_medians", "fit", "fit_relative", "combined", "evaluate",
     "build_reference", "check_grid", "load_reference", "relative_blocks", "load_models", "load_reference_background",
     "save_models", "subtract", "resampled_frames", "main",
@@ -93,7 +98,9 @@ __all__ = [
 
 BLOCK = 64  # side of the blocks whose medians are fitted, in pixels
 KAPPA = 3.0  # sigma clipping of the block medians
-ORDERS = {0: "Constant", 1: "Linear gradient"}  # the polynomial orders offered so far
+MAX_ORDER = 5
+ORDERS = {0: "Constant", 1: "Linear gradient", 2: "Degree 2 (quadratic)", 3: "Degree 3 (cubic)", 4: "Degree 4",
+          5: "Degree 5"}  # polynomial order (total degree in x and y) -> its name
 DEFAULT_ORDER = 0
 MODES = {"relative": "Relative to a reference", "frame": "Per frame"}
 DEFAULT_MODE = "relative"
@@ -134,10 +141,26 @@ class BackgroundModel:
         """The background at the frame centre."""
         return self.coefficients[0]
 
+    def slope(self) -> tuple[float, float]:
+        """The gradient at the frame centre, per pixel along x and y."""
+        if self.order < 1:
+            return 0.0, 0.0
+        return self.coefficients[1] / self.scale[0], self.coefficients[2] / self.scale[1]
+
+    def gradient(self) -> tuple[float, float]:
+        """The gradient at the frame centre as (strength per 1000 px, angle in
+        degrees: 0 = towards +x, 90 = towards +y, counterclockwise, 0..360)."""
+        gx, gy = self.slope()
+        return math.hypot(gx, gy) * 1000, math.degrees(math.atan2(gy, gx)) % 360
+
     def describe(self) -> str:
         text = f"{ORDERS.get(self.order, f'order {self.order}')}: level {self.level:.3f}"
         if self.order >= 1:
-            text += f", gradient x {self.coefficients[1]:+.3f}, y {self.coefficients[2]:+.3f} (centre to edge)"
+            strength, angle = self.gradient()
+            text += (f", {'slope at the centre' if self.order >= 2 else 'gradient'} {strength:.3f} per 1000 px "
+                     f"towards {angle:.0f} deg (0 = +x, counterclockwise)")  # ASCII: it goes into FITS HISTORY
+        if self.order >= 2:
+            text += f", {len(self.coefficients) - 3} higher terms"
         if self.relative:
             text = f"scale {self.ref_scale:.4f} x reference + offset {text}"
         return text
@@ -436,7 +459,7 @@ def build_reference(frames: list, out, rows: int = REFERENCE_ROWS, iterations: i
         if all(m is None for m in models):
             break
     header = headers[0].copy()
-    for key in (SUBTRACTED_KEY, "BKGORDER", "BKGRMS", "BKGMODE", "BKGSCALE", "BZERO", "BSCALE"):
+    for key in (SUBTRACTED_KEY, "BKGORDER", "BKGRMS", "BKGMODE", "BKGSCALE", "BKGGRAD", "BKGANGLE", "BZERO", "BSCALE"):
         header.remove(key, ignore_missing=True, remove_all=True)
     header["NCOMBINE"] = (len(frames), "resampled frames in the median")
     header["HISTORY"] = (f"astroreduce background reference: median of {len(frames)} resampled frames, "
@@ -561,7 +584,11 @@ def subtract(frames: list, models: dict[str, BackgroundModel],
             data[covered] -= background[covered]
             hdul[0].data = data
             header[SUBTRACTED_KEY] = (True, "background model subtracted (astroreduce)")
-            header["BKGORDER"] = (model.order, "background polynomial order (0 const, 1 linear)")
+            header["BKGORDER"] = (model.order, "background polynomial degree (0 const, 1 lin.)")
+            if model.order >= 1:
+                strength, angle = model.gradient()
+                header["BKGGRAD"] = (strength, "background gradient at the centre per 1000 px")
+                header["BKGANGLE"] = (angle, "[deg] its direction, 0 = +x, counterclockwise")
             for k, c in enumerate(model.coefficients):
                 header[f"BKGC{k}"] = (c, "background polynomial coefficient")
             header["BKGRMS"] = (model.rms, "scatter of the block medians about the model")

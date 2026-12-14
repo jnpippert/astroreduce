@@ -61,7 +61,9 @@ def test_terms_and_model_coordinates():
     binned = bg.evaluate(model, (NY, NX), step=10)
     assert binned.shape == (30, 20)
     assert binned[0, 0] == pytest.approx(full[4:6, 4:6].mean(), abs=1e-3)  # bin centre (4.5, 4.5)
-    assert "Linear gradient: level 100.000, gradient x +4.000, y -2.000" in model.describe()
+    # 4 / 99.5 px along x, -2 / 149.5 px along y
+    assert model.slope() == pytest.approx((4 / 99.5, -2 / 149.5))
+    assert "Linear gradient: level 100.000, gradient 42.368 per 1000 px towards 342 deg" in model.describe()
     assert bg.BackgroundModel.from_dict(model.to_dict()) == model
 
 
@@ -83,6 +85,38 @@ def test_fit_recovers_the_background_despite_sources(order):
         assert model.coefficients[2] == pytest.approx(-2.0, abs=0.4)
     assert model.nblocks < len(blocks.values)  # the source's blocks clipped
     assert not blocks.used[(blocks.y > 100) & (blocks.y < 140) & (blocks.x > 60) & (blocks.x < 120)].any()
+
+
+@pytest.mark.parametrize("angle", [0, 30, 135, 250])
+def test_linear_gradient_in_any_direction(angle):
+    """A linear gradient is c1 x + c2 y: it points wherever the background rises."""
+    y, x = np.indices((NY, NX), dtype=float)
+    per_px = 0.05
+    data = (100 + per_px * (np.cos(np.radians(angle)) * x + np.sin(np.radians(angle)) * y)).astype(np.float32)
+    model = bg.fit(bg.block_medians(data, np.ones(data.shape, bool), block=20), 1)
+    strength, found = model.gradient()
+    assert strength == pytest.approx(50.0, abs=0.01)
+    assert (found - angle + 180) % 360 - 180 == pytest.approx(0, abs=0.01)
+    np.testing.assert_allclose(bg.evaluate(model, data.shape), data, atol=1e-3)
+
+
+@pytest.mark.parametrize("order", [2, 3, 5])
+def test_higher_orders_follow_curved_backgrounds(order):
+    rng = np.random.default_rng(order)
+    u = (np.indices((NY, NX))[1] - (NX - 1) / 2) / ((NX - 1) / 2)
+    v = (np.indices((NY, NX))[0] - (NY - 1) / 2) / ((NY - 1) / 2)
+    truth = (100 + 3 * u - 2 * v + 6 * u * u - 4 * u * v + (2 * v**3 if order >= 3 else 0)).astype(np.float32)
+    data = truth + rng.normal(0, 1, truth.shape).astype(np.float32)
+    blocks = bg.block_medians(data, np.ones(data.shape, bool), block=20)
+    model = bg.fit(blocks, order)
+    assert len(model.coefficients) == len(bg.terms(order)) == (order + 1) * (order + 2) // 2
+    np.testing.assert_allclose(bg.evaluate(model, data.shape), truth, atol=0.5)
+    linear = bg.fit(blocks, 1)
+    assert np.abs(bg.evaluate(linear, data.shape) - truth).max() > 3  # a plane cannot follow it
+    assert f"{len(model.coefficients) - 3} higher terms" in model.describe()
+    assert bg.BackgroundModel.from_dict(model.to_dict()) == model
+    with pytest.raises(ValueError, match="too few"):
+        bg.fit(bg.block_medians(data, np.ones(data.shape, bool), block=150), order)  # 2 blocks
 
 
 def test_fit_needs_background_blocks():
@@ -155,6 +189,7 @@ def test_subtract_in_place_once(tmp_path):
     np.testing.assert_allclose(data[:, :-10], 0, atol=1e-3)
     np.testing.assert_allclose(data[:, -10:], plane()[:, -10:])  # weight 0: untouched
     assert header[bg.SUBTRACTED_KEY] is True and header["BKGORDER"] == 1 and header["BKGC0"] == 100.0
+    assert header["BKGGRAD"] == pytest.approx(42.368, abs=1e-3) and header["BKGANGLE"] == pytest.approx(341.6, abs=0.1)
     assert "background subtracted" in str(header["HISTORY"])
     np.testing.assert_allclose(fits.getdata(second), plane(level=50))  # no model: untouched
     assert bg.subtract([first], bg.load_models(path)) == 0  # never twice
@@ -408,7 +443,12 @@ def test_window_steps_through_the_frames(qtbot, tmp_path, monkeypatch):
     assert "turned 90°" in window.axes[0].get_title()  # tall frames are shown wide
     assert window._images[0].get_array().shape == (NX, NY)  # 300 rows x 200 columns, shown turned
     window.order_combo.setCurrentIndex(1)
-    assert "Gradient x +4.000, y -2.000" in window.model_label.text()
+    # tall frame, shown turned: the frame's +x points down on screen
+    assert "Gradient 42.368 per 1000 px\ntowards 342° (frame" in window.model_label.text()
+    assert "on screen 252°" in window.model_label.text()
+    window.order_combo.setCurrentIndex(window.order_combo.findData(3))
+    assert "Slope at the centre" in window.model_label.text() and "+ 7 higher terms" in window.model_label.text()
+    window.order_combo.setCurrentIndex(1)
     # Show Mask off: sources visible, the same cuts
     clim = window._images[0].get_clim()
     window.mask_btn.setChecked(False)
@@ -463,7 +503,7 @@ def test_window_in_relative_mode(qtbot, tmp_path, monkeypatch):
     window.ref_combo.setCurrentIndex(0)
     assert window.reference_background.order == 0
     window.order_combo.setCurrentIndex(1)
-    assert "Gradient x" in window.model_label.text()
+    assert "Gradient " in window.model_label.text()
     window.accept()
     window.accept()
     # the frame with the trail: its blocks clipped, shown masked
@@ -574,6 +614,32 @@ def test_pipeline_runs_the_background_step(frames, tmp_path, fake_swarp, fake_ma
     assert call.endswith(" :: external_reference.fits")
     models = yaml.safe_load((work / "background" / "models.yaml").read_text())
     assert models["reference_file"] == str(night1.resolve())
+
+    # the reference night's source mask next to the file: reused, no maskfits
+    night_mask = tmp_path / "source_mask.fits"
+    mask_header = fits.getheader(night1)
+    mask_header["OBJECT"] = "MASK"
+    fits.writeto(night_mask, np.ones(fits.getdata(night1).shape, dtype=np.uint8), mask_header)
+    for frame in frames:
+        (work / "resampled" / f"{frame.stem}.resamp.fits").unlink()
+    (tmp_path / "maskfits_calls.log").unlink()
+    assert "BACKGROUND_REUSE_MASK=1" in shell_settings(config)
+    result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"source mask of the reference night: {night_mask}" in result.stdout
+    assert not (tmp_path / "maskfits_calls.log").exists()
+    assert (work / "background" / "source_mask.fits").read_bytes() == night_mask.read_bytes()
+    assert "subtracted from 2 of 2 frames" in result.stdout
+    config["background"]["reuse_mask"] = False  # unticked: maskfits after all
+    assert "BACKGROUND_REUSE_MASK=0" in shell_settings(config)
+    (work / "config.yaml").write_text(yaml.safe_dump(config))
+    for frame in frames:
+        (work / "resampled" / f"{frame.stem}.resamp.fits").unlink()
+    result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0 and "source mask of the reference night" not in result.stdout
+    assert (tmp_path / "maskfits_calls.log").read_text().strip().endswith(" :: external_reference.fits")
     config["background"]["reference"] = str(tmp_path / "missing.fits")
     (work / "config.yaml").write_text(yaml.safe_dump(config))
     result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,

@@ -26,9 +26,10 @@
 #   4) background            relative mode: the median of the resampled frames
 #                            -> background/reference.fits (kept: another night
 #                            can use it), or a reference file of another night
-#                            (linked as background/external_reference.fits);
-#                            maskfits on it (mask the sources for the
-#                            reference's own background);
+#                            (linked as background/external_reference.fits;
+#                            the source_mask.fits next to it is reused, no
+#                            maskfits); maskfits on it (mask the sources for
+#                            the reference's own background);
 #                            per frame mode: maskfits on the first resampled
 #                            frame. Quick export (Ctrl+S), close; then a window
 #                            to fit (constant / linear gradient) and accept each
@@ -91,7 +92,8 @@ cd "$WORKDIR"
 LOG="$(basename "$WORKDIR").log"
 
 # the run's settings: NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, RESAMPLE,
-# RESAMPLE_ARGS, BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, COADD, COADD_ARGS, KEEP_RESAMPLED,
+# RESAMPLE_ARGS, BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, BACKGROUND_REUSE_MASK, COADD, COADD_ARGS,
+# KEEP_RESAMPLED,
 # MASK_SATELLITES, MASKFITS, RUN_LABEL
 SETTINGS="$("$PYTHON" -m astroreduce.pipeline "$CONFIG" --shell-settings 2>&1)"
 STATUS=$?
@@ -202,6 +204,7 @@ main() {
             fi
             REFERENCE_ARG=()
             MASK_ON="${RESAMPLED[0]}"
+            REUSE_MASK=""
             if [[ "${BACKGROUND_MODE:-frame}" == relative && -n "${BACKGROUND_REFERENCE:-}" ]]; then
                 if [[ ! -f "$BACKGROUND_REFERENCE" ]]; then
                     echo "ERROR pipeline.sh: background reference not found: $BACKGROUND_REFERENCE"
@@ -210,8 +213,13 @@ main() {
                 echo "##PROGRESS 0 3 background: reference file $(basename "$BACKGROUND_REFERENCE")"
                 echo "~~~~~~~~~~ relative to the reference file $BACKGROUND_REFERENCE"
                 mkdir -p background
-                ln -sfn "$(cd "$(dirname "$BACKGROUND_REFERENCE")" && pwd)/$(basename "$BACKGROUND_REFERENCE")" \
-                    background/external_reference.fits
+                REFERENCE_DIR="$(cd "$(dirname "$BACKGROUND_REFERENCE")" && pwd)"
+                ln -sfn "$REFERENCE_DIR/$(basename "$BACKGROUND_REFERENCE")" background/external_reference.fits
+                # the reference night's source mask (same grid), unless it is this run's own
+                if [[ "${BACKGROUND_REUSE_MASK:-1}" == 1 && -f "$REFERENCE_DIR/source_mask.fits" \
+                      && ! "$REFERENCE_DIR/source_mask.fits" -ef background/source_mask.fits ]]; then
+                    REUSE_MASK="$REFERENCE_DIR/source_mask.fits"
+                fi
                 REFERENCE_ARG=(--reference background/external_reference.fits)
                 MASK_ON=background/external_reference.fits
             elif [[ "${BACKGROUND_MODE:-frame}" == relative ]]; then
@@ -224,18 +232,25 @@ main() {
                 REFERENCE_ARG=(--reference background/reference.fits)
                 MASK_ON=background/reference.fits
             fi
-            echo "##PROGRESS 1 3 maskfits: mask the sources of $(basename "$MASK_ON"), quick export (Ctrl+S), close maskfits"
-            if [[ "${BACKGROUND_MODE:-frame}" == relative ]]; then
-                echo "~~~~~~~~~~ maskfits on the reference: mask the sources (draw or automask) - whatever is left"
-                echo "~~~~~~~~~~ gives the background level of all frames; quick export (Ctrl+S), close maskfits"
+            if [[ -n "$REUSE_MASK" ]]; then
+                echo "##PROGRESS 1 3 background: source mask of the reference night"
+                echo "~~~~~~~~~~ source mask of the reference night: $REUSE_MASK (no maskfits)"
+                rm -f background/source_mask.fits
+                cp "$REUSE_MASK" background/source_mask.fits
             else
-                echo "~~~~~~~~~~ maskfits on the first resampled frame: mask the sources (draw or automask),"
-                echo "~~~~~~~~~~ quick export (Ctrl+S) the mask, then close maskfits"
+                echo "##PROGRESS 1 3 maskfits: mask the sources of $(basename "$MASK_ON"), quick export (Ctrl+S), close maskfits"
+                if [[ "${BACKGROUND_MODE:-frame}" == relative ]]; then
+                    echo "~~~~~~~~~~ maskfits on the reference: mask the sources (draw or automask) - whatever is left"
+                    echo "~~~~~~~~~~ gives the background level of all frames; quick export (Ctrl+S), close maskfits"
+                else
+                    echo "~~~~~~~~~~ maskfits on the first resampled frame: mask the sources (draw or automask),"
+                    echo "~~~~~~~~~~ quick export (Ctrl+S) the mask, then close maskfits"
+                fi
+                rm -f background/source_mask.fits
+                (cd "$(dirname "$MASK_ON")" && "$MASKFITS" "$(basename "$MASK_ON")") \
+                    || echo "WARNING: maskfits ended with an error - using the mask exported so far"
+                "$PYTHON" -m astroreduce.background mask --out background/source_mask.fits "$MASK_ON"
             fi
-            rm -f background/source_mask.fits
-            (cd "$(dirname "$MASK_ON")" && "$MASKFITS" "$(basename "$MASK_ON")") \
-                || echo "WARNING: maskfits ended with an error - using the mask exported so far"
-            "$PYTHON" -m astroreduce.background mask --out background/source_mask.fits "$MASK_ON"
             MASK_ARG=()
             [[ -f background/source_mask.fits ]] && MASK_ARG=(--mask background/source_mask.fits)
             echo "##PROGRESS 2 3 background: fit each frame's background and accept it"

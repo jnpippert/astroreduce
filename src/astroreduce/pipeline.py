@@ -501,7 +501,8 @@ def shell_settings(config: dict, python: str | None = None) -> str:
     """
     The run settings pipeline.sh needs, as bash assignments (it evals them):
     NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, RESAMPLE, RESAMPLE_ARGS (array),
-    BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, COADD, COADD_ARGS (array), KEEP_RESAMPLED,
+    BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, BACKGROUND_REUSE_MASK, COADD, COADD_ARGS (array),
+    KEEP_RESAMPLED,
     MASK_SATELLITES, MASKFITS and RUN_LABEL.
 
     Config keys: ``nproc``, ``wcs`` (the WCS tab: ``{"enabled", "server"}``
@@ -510,7 +511,9 @@ def shell_settings(config: dict, python: str | None = None) -> str:
     default off), ``background`` (the Background tab: ``{"enabled", "mode",
     "reference"}`` or a bool; default off; mode ``relative`` or ``frame``,
     missing: ``frame`` as before 0.3; reference: a reference file of another
-    night for the relative mode, missing: the median of this run's frames),
+    night for the relative mode, missing: the median of this run's frames;
+    reuse_mask: take the source_mask.fits next to that file instead of
+    maskfits, default true),
     ``coadd`` (the Coadd tab: ``{"enabled", "combine"}``
     or a bool; missing in configs from before 0.2, where ``resampling`` also
     meant the stack: then it follows ``resampling``), ``delete_tmp`` (False
@@ -539,6 +542,7 @@ def shell_settings(config: dict, python: str | None = None) -> str:
         "BACKGROUND": 1 if background.get("enabled") else 0,
         "BACKGROUND_MODE": background_mode(background),
         "BACKGROUND_REFERENCE": str(background.get("reference") or ""),
+        "BACKGROUND_REUSE_MASK": 1 if background.get("reuse_mask", True) else 0,
         "COADD": 1 if coadd.get("enabled") else 0,
         "KEEP_RESAMPLED": 0 if config.get("delete_tmp", True) else 1,
         "MASK_SATELLITES": 1 if mask_satellites(config) else 0,

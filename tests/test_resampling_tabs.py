@@ -41,7 +41,13 @@ def test_combine_type_is_remembered(window, qtbot):  # noqa: F811
     assert again.settings() == {"mode": "frame"}  # a reference file only counts in the relative mode
     again.mode_combo.setCurrentIndex(again.mode_combo.findData("relative"))
     assert not again.reference_row.isHidden()
-    assert again.settings() == {"mode": "relative", "reference": "/data/night1/background/reference.fits"}
+    assert again.settings() == {"mode": "relative", "reference": "/data/night1/background/reference.fits",
+                                "reuse_mask": True}
+    again.reuse_mask_check.setChecked(False)
+    assert again.settings()["reuse_mask"] is False
+    again.reference_edit.setText("")
+    assert not again.reuse_mask_check.isEnabled() and again.settings() == {"mode": "relative"}
+    again.reference_edit.setText("/data/night1/background/reference.fits")
     remembered = BackgroundTab()
     qtbot.addWidget(remembered)
     assert remembered.reference() == "/data/night1/background/reference.fits"

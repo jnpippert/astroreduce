@@ -193,14 +193,16 @@ After the WCS step the frames go through three tabs, in this order:
      `background/reference.fits`. All nights fitted against one reference
      match each other. It must be on the same grid (same RA / Dec, Image Size
      and pixel scale in Resampling), which is checked. It is linked into the
-     run as `background/external_reference.fits`.
+     run as `background/external_reference.fits`. With **Reuse its source
+     mask** (default) the reference night's `source_mask.fits` next to it is
+     taken over and maskfits does not open; without one there it opens as
+     usual.
    - maskfits opens on the reference: mask the sources, quick export, close.
      This mask only sets the **reference background**: one polynomial
-     (constant or linear gradient) fitted to the reference's unmasked pixels,
-     once for all frames.
+     fitted to the reference's unmasked pixels, once for all frames.
    - The **background window** fits each frame against the reference:
-     `frame = scale x reference + offset`, the offset a constant or linear
-     gradient, fitted to 64 x 64 px block medians of all covered pixels
+     `frame = scale x reference + offset`, the offset a polynomial, fitted to
+     64 x 64 px block medians of all covered pixels
      (no source mask). The target is in the frame and in the reference
      alike, so it cancels, and its range of brightness pins down the scale
      (transparency). The panels show the light, the background that will be
@@ -222,10 +224,20 @@ After the WCS step the frames go through three tabs, in this order:
    - Then the **background window** shows one frame after the other, turned
      by 90° when it is taller than wide so the panels use the screen: the
      light at the top, its background model below and the residual (light -
-     model) at the bottom (light and residual in the same colormap). Pick
-     **Constant** or **Linear gradient**; the model is fitted to the medians
-     of 64 x 64 px blocks of the unmasked pixels with 3-sigma clipping.
-     **Show Mask** (M) shows or hides the source mask.
+     model) at the bottom (light and residual in the same colormap). The
+     model is a polynomial fitted to the medians of 64 x 64 px blocks of the
+     unmasked pixels with 3-sigma clipping. **Show Mask** (M) shows or hides
+     the source mask.
+
+   The polynomial (in both modes, for the frames and the reference
+   background) is **Constant**, **Linear gradient** or **Degree 2** to **5**
+   (all terms x^i y^j with i + j up to the degree, for curved backgrounds;
+   with only a few blocks, e.g. the edges around a big target, a high degree
+   bends freely, so check the residual). A linear gradient can point any way:
+   the window shows its strength per 1000 px and its direction (0° = the
+   frame's +x, counterclockwise, and where that points on the turned
+   screen); for higher degrees the slope at the centre. The header gets
+   `BKGGRAD` and `BKGANGLE`.
 
    In both modes, **Accept** (Return) loads the next frame and **Back**
    (Backspace) the one before. The models go into `background/models.yaml`

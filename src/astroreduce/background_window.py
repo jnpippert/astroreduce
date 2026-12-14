@@ -73,6 +73,23 @@ def load_relative_frame(path: Path, reference: np.ndarray) -> _Frame:
     return _Frame(path, data.shape, step, light, light, blocks)
 
 
+def gradient_lines(model: bg.BackgroundModel, shown: tuple) -> list[str]:
+    """The model's gradient for the side panel: strength and direction, in
+    the frame's axes and as shown (tall frames are shown turned: the frame's
+    +x points down, so on screen the angle is 90° less)."""
+    if model.order < 1:
+        return []
+    strength, angle = model.gradient()
+    what = "Slope at the centre" if model.order >= 2 else "Gradient"
+    lines = [f"{what} {strength:.3f} per 1000 px"]
+    turned = shown[0] > shown[1]
+    lines.append(f"towards {angle:.0f}° (frame: 0° = +x, counterclockwise)"
+                 + (f"\non screen {(angle - 90) % 360:.0f}° (0° = right)" if turned else ""))
+    if model.order >= 2:
+        lines.append(f"+ {len(model.coefficients) - 3} higher terms (curvature)")
+    return lines
+
+
 def clipped_view(blocks: bg.Blocks, shape: tuple) -> np.ndarray:
     """The display bins (of `shape`) inside blocks the last fit clipped."""
     ny, nx = shape[:2]
@@ -149,8 +166,11 @@ class BackgroundWindow(QMainWindow):
         for order, name in bg.ORDERS.items():
             self.order_combo.addItem(name, order)
         self.order_combo.setToolTip(
-            "Frame minus scale x reference: a constant offset, or an offset plus a linear gradient"
-            if self.relative else "Polynomial of the background: a constant level, or a level plus a linear gradient")
+            ("Frame minus scale x reference: a constant offset, a linear gradient (any direction) or a "
+             "polynomial of higher degree" if self.relative else
+             "Polynomial of the background: a constant level, a linear gradient (any direction) or a higher "
+             "degree for curved backgrounds")
+            + ".\nHigher degrees bend where there are few blocks (e.g. only the edges): check the residual.")
         self.order_combo.currentIndexChanged.connect(self._refit)
         self.model_label = QLabel()
         self.model_label.setWordWrap(True)
@@ -252,8 +272,7 @@ class BackgroundWindow(QMainWindow):
             return
         m = self.reference_background
         lines = [f"Level {m.level:.3f}"]
-        if m.order >= 1:
-            lines.append(f"Gradient x {m.coefficients[1]:+.3f}, y {m.coefficients[2]:+.3f}")
+        lines += gradient_lines(m, self._ref_view.shape)
         lines.append(f"{m.nblocks} of {len(self._ref_blocks.values)} blocks (source mask), scatter {m.rms:.3f}")
         self.ref_label.setText("\n".join(lines))
 
@@ -276,8 +295,7 @@ class BackgroundWindow(QMainWindow):
         m = self.model
         lines = [f"Scale to the reference {m.ref_scale:.4f}", f"Offset {m.level:+.3f}"] if self.relative else [
             f"Level {m.level:.3f}"]
-        if m.order >= 1:
-            lines.append(f"Gradient x {m.coefficients[1]:+.3f}, y {m.coefficients[2]:+.3f}\n(frame axes, centre to edge)")
+        lines += gradient_lines(m, self.frame.light.shape)
         lines.append(f"{m.nblocks} of {len(self.frame.blocks.values)} blocks of {bg.BLOCK} px used, "
                      f"scatter {m.rms:.3f}")
         self.model_label.setText("\n".join(lines))
