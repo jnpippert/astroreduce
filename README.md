@@ -169,7 +169,10 @@ After the WCS step the frames go through three tabs, in this order:
 1. **Resampling**: SWarp (`astromatic/resample.sh`) puts every frame SCAMP
    solved onto one common grid, without stacking:
    `resampled/<frame>.resamp.fits` plus `<frame>.resamp.weight.fits`, and the
-   grid itself as `resampled/grid.head`. Frames SCAMP could not solve are left
+   grid itself as `resampled/grid.head`. Like a single-frame coadd, every
+   resampled frame covers the whole grid (centre and size below): all have
+   the same size and WCS, so a star sits on the same pixel in every frame
+   (outside a frame's own footprint: value 0, weight 0). Frames SCAMP could not solve are left
    out (with the WCS step off, all frames are resampled with the telescope's
    WCS).
    - **RA / Dec**: centre of the grid; empty = the centre of all frames.
@@ -179,8 +182,8 @@ After the WCS step the frames go through three tabs, in this order:
    subtracted (`astroreduce.background`, needs maskfits):
    - maskfits opens on the first resampled frame: mask its sources yourself
      (draw, or maskfits' automask), **quick export** (Ctrl+S), close maskfits.
-     The mask goes to `background/source_mask.fits`; all frames share the
-     grid, so it is moved onto every other frame by its pixel offset.
+     The mask goes to `background/source_mask.fits` and applies to every
+     frame, as they all cover the same grid.
    - Then the **background window** shows one frame after the other, turned
      by 90° when it is taller than wide so the panels use the screen: the
      light at the top, its background model below and the residual (light -

@@ -7,9 +7,9 @@ The Background step of the pipeline (between Resampling and Coadd), on
    where the user masks the sources (drawn, or with maskfits' automask); the
    mask quick-exported there (``mask_<frame>.fits``, 1 = background,
    0 = source) is moved to ``background/source_mask.fits`` (``mask``
-   command). All frames share the grid of the resampling, so the mask is moved
-   onto every other frame by its integer CRPIX offset; pixels it does not
-   cover count as background.
+   command). All frames cover the whole grid of the resampling
+   (astroreduce.resampling), so the mask fits every frame; frames of an
+   older run, cut to their footprint, get it moved by their CRPIX offset.
 2. **fit** (the window of astroreduce.background_window): every frame's
    background pixels (source mask 1 and resampled weight > 0) are reduced to
    medians of ``BLOCK`` x ``BLOCK`` blocks, and a polynomial in x and y of the

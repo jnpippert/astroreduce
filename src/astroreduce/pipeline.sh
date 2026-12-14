@@ -173,7 +173,7 @@ main() {
             echo "WARNING: WCS step off: resampling with the telescope's WCS"
         fi
         if [[ ${#FRAMES[@]} -gt 0 ]]; then
-            bash "$ASTROMATIC/resample.sh" --configs "$ASTROMATIC" --outdir resampled \
+            bash "$ASTROMATIC/resample.sh" --configs "$ASTROMATIC" --outdir resampled --python "$PYTHON" \
                 --nthreads "$NPROC" ${RESAMPLE_ARGS[@]+"${RESAMPLE_ARGS[@]}"} "${FRAMES[@]}"
         else
             echo "no frames to resample: SWarp skipped"

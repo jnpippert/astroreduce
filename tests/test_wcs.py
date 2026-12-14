@@ -374,9 +374,19 @@ def fake_swarp(tmp_path):
         printf '\\x1b[1M> Resampling...\\n------- Output File %s:\\n' "$OUT"
         [[ -n "${{FAKE_SWARP_FAIL:-}}" ]] && exit 0
         [[ -f "${{OUT%.fits}}.head" ]] && {{ cat "${{OUT%.fits}}.head"; echo; }} >> {tmp_path}/swarp_heads.log
-        if [[ "$HEADER_ONLY" == Y ]]; then
-            printf '%-80s' "SIMPLE  =                    T" "NAXIS1  =                 4000" \\
-                "NAXIS2  =                 3000" "CRVAL1  =                322.5" END "" > "$OUT"
+        if [[ "$HEADER_ONLY" == Y ]]; then  # the grid: the first frame's WCS, 10 px more on each side
+            {sys.executable} -c "
+        import sys
+        from astropy.io import fits
+        frame = fits.getheader(sys.argv[1])
+        grid = fits.Header()
+        grid['SIMPLE'], grid['BITPIX'], grid['NAXIS'] = True, -32, 2
+        grid['NAXIS1'], grid['NAXIS2'] = frame['NAXIS1'] + 20, frame['NAXIS2'] + 20
+        for key in ('CTYPE1', 'CTYPE2', 'CRVAL1', 'CRVAL2', 'CD1_1', 'CD1_2', 'CD2_1', 'CD2_2'):
+            grid[key] = frame[key]
+        grid['CRPIX1'], grid['CRPIX2'] = frame['CRPIX1'] + 10, frame['CRPIX2'] + 10
+        open(sys.argv[2], 'w').write(grid.tostring())
+        " "${{INPUTS[0]}}" "$OUT"
         elif [[ "$COMBINE" == N ]]; then
             for INPUT in "${{INPUTS[@]}}"; do
                 NAME="$(basename "${{INPUT%.fits}}")"
@@ -393,7 +403,7 @@ def fake_swarp(tmp_path):
 
 def run_astromatic(script, args, cwd, fake_swarp, **env):
     bindir, _ = fake_swarp
-    environment = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", **env}
+    environment = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "ASTROPYPE_PYTHON": sys.executable, **env}
     return subprocess.run(["bash", str(script), *args], cwd=cwd, env=environment, capture_output=True,
                           text=True, timeout=60)
 
@@ -417,7 +427,16 @@ def test_resample_sh(frames, fake_swarp):
     assert sorted(f.name for f in resampled.iterdir()) == sorted(
         [f"{f.stem}.resamp.fits" for f in frames] + [f"{f.stem}.resamp.weight.fits" for f in frames] + ["grid.head"])
     grid = (resampled / "grid.head").read_text().splitlines()  # the header as 80-character lines up to END
-    assert grid[1].startswith("NAXIS1  =") and grid[-1].strip() == "END" and all(len(line) == 80 for line in grid)
+    assert grid[3].startswith("NAXIS1  =") and grid[-1].strip() == "END" and all(len(line) == 80 for line in grid)
+    # every resampled frame and weight map covers the whole grid, the frame 10 px in from its edges
+    head = fits.Header.fromtextfile(str(resampled / "grid.head"))
+    for frame in frames:
+        for name in (f"{frame.stem}.resamp.fits", f"{frame.stem}.resamp.weight.fits"):
+            data, header = fits.getdata(resampled / name, header=True)
+            assert data.shape == (head["NAXIS2"], head["NAXIS1"]) and header["CRPIX1"] == head["CRPIX1"]
+            np.testing.assert_array_equal(data[10:-10, 10:-10], fits.getdata(frame))
+            assert not data[:10].any() and not data[:, -10:].any()
+    assert "2 resampled frames on the full grid" in result.stdout
     (grid_call, resample_call) = swarp_calls(fake_swarp)
     for cwd, args in (grid_call, resample_call):
         assert Path(cwd).resolve() == resampled.resolve()

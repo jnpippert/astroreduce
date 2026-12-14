@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Resampling of reduced frames with SWarp: every frame onto one common grid,
-# not stacked (coadd.sh does that, after any steps in between).
+# not stacked (coadd.sh does that, after any steps in between). Every
+# resampled frame covers the whole grid (as a single-frame coadd: same size
+# and WCS for all, so a pixel is the same sky position in every frame).
 # The frames carry their WCS in the header (the SCAMP solution of wcs.sh).
 # With <frame>.weight.fits next to every frame (hot-pixel mask / maskfits),
 # those are the input weights and get resampled too.
-#   -> <outdir>/<frame>.resamp.fits         every frame on the grid
+#   -> <outdir>/<frame>.resamp.fits         every frame on the whole grid
 #   -> <outdir>/<frame>.resamp.weight.fits  its weight map
 #   -> <outdir>/grid.head                   the grid (coadd.sh stacks onto it)
 #
-# Usage: resample.sh [--configs DIR] [--outdir DIR] [--nthreads N]
+# Usage: resample.sh [--configs DIR] [--outdir DIR] [--nthreads N] [--python PY]
 #                    [--center RA,DEC] [--size W,H] [--resampling TYPE]
 #                    file1.fits [file2.fits ...]
+#   --python      interpreter with astroreduce (default: $ASTROPYPE_PYTHON or python3)
 #   --center      e.g. 21:29:58.3,+12:10:01 (default: the centre of all frames)
 #   --size        grid size in pixels (default: everything the frames cover)
 #   --resampling  NEAREST, BILINEAR, LANCZOS2, LANCZOS3, LANCZOS4 (default: swarp.conf)
@@ -23,13 +26,14 @@ NTHREADS=0
 CENTER=""
 SIZE=""
 RESAMPLING=""
+PYTHON="${ASTROPYPE_PYTHON:-python3}"
 FILES=()
 
 # SWarp may live outside a GUI app's PATH
 export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
 
 help() {
-    sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -42,6 +46,7 @@ while [[ $# -gt 0 ]]; do
         --center) CENTER="$2"; shift 2 ;;
         --size) SIZE="$2"; shift 2 ;;
         --resampling) RESAMPLING="$2"; shift 2 ;;
+        --python) PYTHON="$2"; shift 2 ;;
         *.weight.fits) shift ;;  # weight maps are found next to their frames
         *.fits) FILES+=("$1"); shift ;;
         *) echo "resample.sh: ignoring argument $1"; shift ;;
@@ -129,4 +134,9 @@ if [[ $STATUS -ne 0 ]] || [[ $MISSING -eq ${#INPUTS[@]} ]]; then
     echo "ERROR resample.sh: SWarp did not resample the frames"
     exit 1
 fi
+# SWarp cuts each to its own footprint: into the whole grid, all alike
+"$PYTHON" -m astroreduce.resampling --grid "$OUTDIR/grid.head" "$OUTDIR"/*.resamp.fits || {
+    echo "ERROR resample.sh: could not put the resampled frames onto the grid"
+    exit 1
+}
 echo "~~~~~~~~~~ resampled: $(( ${#INPUTS[@]} - MISSING )) of ${#INPUTS[@]} frames in $OUTDIR (grid: grid.head)"
