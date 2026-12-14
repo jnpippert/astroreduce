@@ -845,6 +845,10 @@ class MainWindow(QMainWindow):
             if not self.mask_tab.maskfits:
                 self.statusBar().showMessage("Background needs maskfits for the source mask (pip install maskfits) - not found.")
                 return
+            reference = self.background_tab.reference()
+            if reference and not Path(reference).expanduser().is_file():
+                self.statusBar().showMessage(f"Background reference not found: {reference}")
+                return
 
         date_str = datetime.now().strftime("%Y%m%d")
         base_name = f"{_slug(object_name)}_{_slug(filter_name)}_{date_str}"

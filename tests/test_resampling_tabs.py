@@ -14,7 +14,7 @@ def test_tabs_in_pipeline_order(window):  # noqa: F811
     assert "combine" not in window.resampling_tab.settings()
     assert window.resampling_tab.settings()["method"] == "LANCZOS3"
     assert window.coadd_tab.settings() == {"combine": "MEDIAN"}
-    assert window.background_tab.settings() == {} and not window.background_tab.is_active()
+    assert window.background_tab.settings() == {"mode": "relative"} and not window.background_tab.is_active()
     # tests: SWarp steps off (conftest)
     assert not window.resampling_tab.is_active() and not window.coadd_tab.is_active()
 
@@ -32,6 +32,19 @@ def test_combine_type_is_remembered(window, qtbot):  # noqa: F811
     background = BackgroundTab()
     qtbot.addWidget(background)
     assert background.is_active()
+    window.background_tab.mode_combo.setCurrentIndex(window.background_tab.mode_combo.findData("frame"))
+    again = BackgroundTab()
+    qtbot.addWidget(again)
+    assert again.settings() == {"mode": "frame"} and "empty sky" in again.note.text()
+    assert again.reference_row.isHidden()
+    again.reference_edit.setText("/data/night1/background/reference.fits")
+    assert again.settings() == {"mode": "frame"}  # a reference file only counts in the relative mode
+    again.mode_combo.setCurrentIndex(again.mode_combo.findData("relative"))
+    assert not again.reference_row.isHidden()
+    assert again.settings() == {"mode": "relative", "reference": "/data/night1/background/reference.fits"}
+    remembered = BackgroundTab()
+    qtbot.addWidget(remembered)
+    assert remembered.reference() == "/data/night1/background/reference.fits"
 
 
 def _select(window, tmp_path):
@@ -61,7 +74,7 @@ def test_config_has_the_three_steps(window, tmp_path, monkeypatch):  # noqa: F81
     config = yaml.safe_load((run_dir / "config.yaml").read_text())
     assert config["resampling"]["enabled"] and config["resampling"]["ra"] == "21:29:58"
     assert "combine" not in config["resampling"]
-    assert config["background"] == {"enabled": False}
+    assert config["background"] == {"enabled": False, "mode": "relative"}
     assert config["coadd"] == {"enabled": True, "combine": "AVERAGE"}
 
 
@@ -74,4 +87,9 @@ def test_background_needs_the_resampling_and_maskfits(window, tmp_path):  # noqa
     window.mask_tab.maskfits = None
     window._on_run_clicked()
     assert "Background needs maskfits" in window.statusBar().currentMessage()
+    window.mask_tab.maskfits = "maskfits"
+    window.background_tab.mode_combo.setCurrentIndex(window.background_tab.mode_combo.findData("relative"))
+    window.background_tab.reference_edit.setText(str(tmp_path / "missing.fits"))
+    window._on_run_clicked()
+    assert "Background reference not found" in window.statusBar().currentMessage()
     assert not list(tmp_path.glob("M33_*"))  # no run directory made

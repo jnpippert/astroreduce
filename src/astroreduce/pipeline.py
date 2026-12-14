@@ -501,14 +501,17 @@ def shell_settings(config: dict, python: str | None = None) -> str:
     """
     The run settings pipeline.sh needs, as bash assignments (it evals them):
     NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, RESAMPLE, RESAMPLE_ARGS (array),
-    BACKGROUND, COADD, COADD_ARGS (array), KEEP_RESAMPLED, MASK_SATELLITES,
-    MASKFITS and RUN_LABEL.
+    BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, COADD, COADD_ARGS (array), KEEP_RESAMPLED,
+    MASK_SATELLITES, MASKFITS and RUN_LABEL.
 
     Config keys: ``nproc``, ``wcs`` (the WCS tab: ``{"enabled", "server"}``
     or a bool; default off), ``refcat_dir``, ``resampling`` (the Resampling
     tab: ``{"enabled", "ra", "dec", "width", "height", "method"}`` or a bool;
-    default off), ``background`` (the Background tab: ``{"enabled"}`` or a
-    bool; default off), ``coadd`` (the Coadd tab: ``{"enabled", "combine"}``
+    default off), ``background`` (the Background tab: ``{"enabled", "mode",
+    "reference"}`` or a bool; default off; mode ``relative`` or ``frame``,
+    missing: ``frame`` as before 0.3; reference: a reference file of another
+    night for the relative mode, missing: the median of this run's frames),
+    ``coadd`` (the Coadd tab: ``{"enabled", "combine"}``
     or a bool; missing in configs from before 0.2, where ``resampling`` also
     meant the stack: then it follows ``resampling``), ``delete_tmp`` (False
     keeps the resampled frames after the coadd) and ``mask`` (the Mask tab:
@@ -534,6 +537,8 @@ def shell_settings(config: dict, python: str | None = None) -> str:
         "REFCAT_DIR": str(config.get("refcat_dir") or DEFAULT_REFCAT_DIR),
         "RESAMPLE": 1 if resampling.get("enabled") else 0,
         "BACKGROUND": 1 if background.get("enabled") else 0,
+        "BACKGROUND_MODE": background_mode(background),
+        "BACKGROUND_REFERENCE": str(background.get("reference") or ""),
         "COADD": 1 if coadd.get("enabled") else 0,
         "KEEP_RESAMPLED": 0 if config.get("delete_tmp", True) else 1,
         "MASK_SATELLITES": 1 if mask_satellites(config) else 0,
@@ -549,6 +554,16 @@ def shell_settings(config: dict, python: str | None = None) -> str:
 def command(pipeline_dir, python: str | None = None) -> list:
     """The command line that runs the pipeline on a work directory (its config.yaml)."""
     return ["bash", str(PIPELINE_SH), str(Path(pipeline_dir)), "--python", python or sys.executable]
+
+
+def background_mode(background: dict) -> str:
+    """The Background step's mode: ``relative`` or ``frame`` (astroreduce.background.MODES)."""
+    from .background import MODES
+
+    mode = background.get("mode") or "frame"  # configs from before 0.3 fitted per frame
+    if mode not in MODES:
+        raise PipelineError(f"background mode {mode!r}: must be one of {', '.join(MODES)}")
+    return mode
 
 
 def _step(config: dict, key: str) -> dict:

@@ -23,8 +23,14 @@
 #                            the solution goes into the headers of reduced/*.fits
 #   3) resampling            SWarp (astromatic/resample.sh)   -> resampled/*.resamp.fits
 #                            every frame on one grid (resampled/grid.head)
-#   4) background            maskfits on the first resampled frame: mask the
-#                            sources, quick export (Ctrl+S), close; then a window
+#   4) background            relative mode: the median of the resampled frames
+#                            -> background/reference.fits (kept: another night
+#                            can use it), or a reference file of another night
+#                            (linked as background/external_reference.fits);
+#                            maskfits on it (mask the sources for the
+#                            reference's own background);
+#                            per frame mode: maskfits on the first resampled
+#                            frame. Quick export (Ctrl+S), close; then a window
 #                            to fit (constant / linear gradient) and accept each
 #                            frame's background -> background/models.yaml;
 #                            the models are subtracted from resampled/*.resamp.fits
@@ -85,7 +91,7 @@ cd "$WORKDIR"
 LOG="$(basename "$WORKDIR").log"
 
 # the run's settings: NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, RESAMPLE,
-# RESAMPLE_ARGS, BACKGROUND, COADD, COADD_ARGS, KEEP_RESAMPLED,
+# RESAMPLE_ARGS, BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, COADD, COADD_ARGS, KEEP_RESAMPLED,
 # MASK_SATELLITES, MASKFITS, RUN_LABEL
 SETTINGS="$("$PYTHON" -m astroreduce.pipeline "$CONFIG" --shell-settings 2>&1)"
 STATUS=$?
@@ -194,19 +200,51 @@ main() {
                 echo "ERROR pipeline.sh: maskfits not found ($MASKFITS)"
                 exit 1
             fi
-            echo "##PROGRESS 0 2 maskfits: mask the sources of $(basename "${RESAMPLED[0]}"), quick export (Ctrl+S), close maskfits"
-            echo "~~~~~~~~~~ maskfits on the first resampled frame: mask the sources (draw or automask),"
-            echo "~~~~~~~~~~ quick export (Ctrl+S) the mask, then close maskfits"
+            REFERENCE_ARG=()
+            MASK_ON="${RESAMPLED[0]}"
+            if [[ "${BACKGROUND_MODE:-frame}" == relative && -n "${BACKGROUND_REFERENCE:-}" ]]; then
+                if [[ ! -f "$BACKGROUND_REFERENCE" ]]; then
+                    echo "ERROR pipeline.sh: background reference not found: $BACKGROUND_REFERENCE"
+                    exit 1
+                fi
+                echo "##PROGRESS 0 3 background: reference file $(basename "$BACKGROUND_REFERENCE")"
+                echo "~~~~~~~~~~ relative to the reference file $BACKGROUND_REFERENCE"
+                mkdir -p background
+                ln -sfn "$(cd "$(dirname "$BACKGROUND_REFERENCE")" && pwd)/$(basename "$BACKGROUND_REFERENCE")" \
+                    background/external_reference.fits
+                REFERENCE_ARG=(--reference background/external_reference.fits)
+                MASK_ON=background/external_reference.fits
+            elif [[ "${BACKGROUND_MODE:-frame}" == relative ]]; then
+                echo "##PROGRESS 0 3 background: median of the ${#RESAMPLED[@]} resampled frames"
+                echo "~~~~~~~~~~ relative to a reference: every frame is fitted against the median of all"
+                if ! "$PYTHON" -m astroreduce.background reference --out background/reference.fits "${RESAMPLED[@]}"; then
+                    echo "ERROR pipeline.sh: the background reference failed"
+                    exit 1
+                fi
+                REFERENCE_ARG=(--reference background/reference.fits)
+                MASK_ON=background/reference.fits
+            fi
+            echo "##PROGRESS 1 3 maskfits: mask the sources of $(basename "$MASK_ON"), quick export (Ctrl+S), close maskfits"
+            if [[ "${BACKGROUND_MODE:-frame}" == relative ]]; then
+                echo "~~~~~~~~~~ maskfits on the reference: mask the sources (draw or automask) - whatever is left"
+                echo "~~~~~~~~~~ gives the background level of all frames; quick export (Ctrl+S), close maskfits"
+            else
+                echo "~~~~~~~~~~ maskfits on the first resampled frame: mask the sources (draw or automask),"
+                echo "~~~~~~~~~~ quick export (Ctrl+S) the mask, then close maskfits"
+            fi
             rm -f background/source_mask.fits
-            (cd resampled && "$MASKFITS" "$(basename "${RESAMPLED[0]}")") \
+            (cd "$(dirname "$MASK_ON")" && "$MASKFITS" "$(basename "$MASK_ON")") \
                 || echo "WARNING: maskfits ended with an error - using the mask exported so far"
-            "$PYTHON" -m astroreduce.background mask --out background/source_mask.fits "${RESAMPLED[0]}"
+            "$PYTHON" -m astroreduce.background mask --out background/source_mask.fits "$MASK_ON"
             MASK_ARG=()
             [[ -f background/source_mask.fits ]] && MASK_ARG=(--mask background/source_mask.fits)
-            echo "##PROGRESS 1 2 background: fit each frame's background and accept it"
+            echo "##PROGRESS 2 3 background: fit each frame's background and accept it"
             echo "~~~~~~~~~~ background window: pick constant or linear gradient, accept each frame (Return)"
-            "$PYTHON" -m astroreduce.background fit --models background/models.yaml \
-                ${MASK_ARG[@]+"${MASK_ARG[@]}"} "${RESAMPLED[@]}"
+            if ! "$PYTHON" -m astroreduce.background fit --models background/models.yaml \
+                ${MASK_ARG[@]+"${MASK_ARG[@]}"} ${REFERENCE_ARG[@]+"${REFERENCE_ARG[@]}"} "${RESAMPLED[@]}"; then
+                echo "ERROR pipeline.sh: the background fit failed"
+                exit 1
+            fi
             "$PYTHON" -m astroreduce.background subtract --models background/models.yaml "${RESAMPLED[@]}"
         else
             echo "no resampled frames: background skipped"

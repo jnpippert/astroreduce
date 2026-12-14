@@ -1,7 +1,9 @@
 """Background models of the resampled frames, and their subtraction.
 
 The Background step of the pipeline (between Resampling and Coadd), on
-``resampled/*.resamp.fits``:
+``resampled/*.resamp.fits``, in one of two modes (``MODES``):
+
+**Per frame** (``frame``), for fields with plenty of empty sky:
 
 1. **source mask**: pipeline.sh opens maskfits on the first resampled frame,
    where the user masks the sources (drawn, or with maskfits' automask); the
@@ -20,19 +22,47 @@ The Background step of the pipeline (between Resampling and Coadd), on
    is > 0), in place; ``BKGSUB = T`` in the header keeps a rerun from
    subtracting it twice.
 
+**Relative to a reference** (``relative``), also for a target that fills the
+frame: the frames are matched to each other, not to empty sky.
+
+1. **reference**: the pixel-by-pixel median of all resampled frames
+   (``background/reference.fits``, ``reference`` command), each frame
+   matched to the median (scale and offset as in step 3) and the median
+   taken again, ``REFERENCE_ITERATIONS`` times: a plain median of frames with
+   different skies and transparency picks different frames in different
+   places. Or a reference file of another night on the same grid (its
+   ``background/reference.fits``), so that the nights match each other.
+2. **source mask** as above, but drawn on the reference: it only serves the
+   reference's own background (step 4).
+3. **fit**: every frame's block medians against the reference's, over the
+   same pixels (no source mask): ``frame = scale * reference + offset``,
+   offset a polynomial of the chosen order. The target is in the frame and
+   in the reference alike, so it cancels instead of spoiling the fit, and its
+   range of brightness pins down the scale (transparency); clipped blocks
+   are what differs (satellites, variable stars).
+4. **reference background**: one polynomial fitted to the reference's
+   background pixels (source mask 1), once for all frames.
+5. **subtract**: ``offset + scale * reference background`` (still a
+   polynomial) from each frame: every frame then holds ``scale * (target +
+   what is left of the reference's background)``, backgrounds matched.
+
 The model uses coordinates relative to the frame centre, scaled to -1..1 at
 the edges: coefficient 0 is the level at the centre, coefficients 1 and 2 (a
 linear gradient) the change from the centre to the right and the top edge.
 
 Command line (what pipeline.sh runs)::
 
-    python -m astroreduce.background mask --out background/source_mask.fits resampled/<first>.resamp.fits
+    python -m astroreduce.background reference --out background/reference.fits resampled/*.resamp.fits
+    python -m astroreduce.background mask --out background/source_mask.fits background/reference.fits
     python -m astroreduce.background fit --models background/models.yaml \\
-        [--mask background/source_mask.fits] [--auto] resampled/*.resamp.fits
+        [--mask background/source_mask.fits] [--reference background/reference.fits] [--auto] \\
+        resampled/*.resamp.fits
     python -m astroreduce.background subtract --models background/models.yaml resampled/*.resamp.fits
 
-``fit --auto`` (or ``ASTROREDUCE_BACKGROUND_AUTO=1``) accepts a model of
-``--order`` for every frame without the window.
+``fit`` without ``--reference`` fits per frame (the source mask then drawn
+on the first frame). ``fit --auto`` (or ``ASTROREDUCE_BACKGROUND_AUTO=1``)
+accepts a model of ``--order`` for every frame (and ``--ref-order`` for the
+reference background) without the window.
 """
 
 from __future__ import annotations
@@ -41,6 +71,7 @@ import argparse
 import os
 import shutil
 import sys
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,15 +85,21 @@ from astropype.logger import logger
 from .masking import find_mask
 
 __all__ = [
-    "BLOCK", "ORDERS", "AUTO_ENV", "SUBTRACTED_KEY", "BackgroundModel", "Blocks", "source_mask_for",
-    "coverage", "background_pixels", "binned", "block_medians", "fit", "evaluate", "load_models", "save_models", "subtract",
-    "resampled_frames", "main",
+    "BLOCK", "ORDERS", "MODES", "AUTO_ENV", "SUBTRACTED_KEY", "BackgroundModel", "Blocks", "source_mask_for",
+    "coverage", "background_pixels", "binned", "block_medians", "fit", "fit_relative", "combined", "evaluate",
+    "build_reference", "check_grid", "load_reference", "relative_blocks", "load_models", "load_reference_background",
+    "save_models", "subtract", "resampled_frames", "main",
 ]
 
 BLOCK = 64  # side of the blocks whose medians are fitted, in pixels
 KAPPA = 3.0  # sigma clipping of the block medians
 ORDERS = {0: "Constant", 1: "Linear gradient"}  # the polynomial orders offered so far
 DEFAULT_ORDER = 0
+MODES = {"relative": "Relative to a reference", "frame": "Per frame"}
+DEFAULT_MODE = "relative"
+REFERENCE_ROWS = 256  # rows of all frames read at once for the median reference
+REFERENCE_ITERATIONS = 2  # frames matched to the median and the median taken again
+GRID_KEYS = ("NAXIS1", "NAXIS2", "CRPIX1", "CRPIX2", "CRVAL1", "CRVAL2", "CD1_1", "CD1_2", "CD2_1", "CD2_2")
 AUTO_ENV = "ASTROREDUCE_BACKGROUND_AUTO"  # 1: fit accepts every frame without the window
 SUBTRACTED_KEY = "BKGSUB"  # header key: the background model is subtracted
 RESAMPLED_SUFFIX = ".resamp.fits"
@@ -85,6 +122,12 @@ class BackgroundModel:
     scale: tuple[float, float]
     rms: float = float("nan")  # clipped scatter of the block medians about the model
     nblocks: int = 0  # blocks the fit used
+    # relative mode: the frame is ref_scale * reference + this polynomial (its offset to the reference)
+    ref_scale: float | None = None
+
+    @property
+    def relative(self) -> bool:
+        return self.ref_scale is not None
 
     @property
     def level(self) -> float:
@@ -95,17 +138,24 @@ class BackgroundModel:
         text = f"{ORDERS.get(self.order, f'order {self.order}')}: level {self.level:.3f}"
         if self.order >= 1:
             text += f", gradient x {self.coefficients[1]:+.3f}, y {self.coefficients[2]:+.3f} (centre to edge)"
+        if self.relative:
+            text = f"scale {self.ref_scale:.4f} x reference + offset {text}"
         return text
 
     def to_dict(self) -> dict:
-        return {"order": self.order, "coefficients": [float(c) for c in self.coefficients],
+        data = {"order": self.order, "coefficients": [float(c) for c in self.coefficients],
                 "center": [float(c) for c in self.center], "scale": [float(s) for s in self.scale],
                 "rms": float(self.rms), "nblocks": int(self.nblocks)}
+        if self.relative:
+            data["ref_scale"] = float(self.ref_scale)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "BackgroundModel":
+        ref_scale = data.get("ref_scale")
         return cls(int(data["order"]), [float(c) for c in data["coefficients"]], tuple(data["center"]),
-                   tuple(data["scale"]), float(data.get("rms", "nan")), int(data.get("nblocks", 0)))
+                   tuple(data["scale"]), float(data.get("rms", "nan")), int(data.get("nblocks", 0)),
+                   None if ref_scale is None else float(ref_scale))
 
 
 def _frame_geometry(shape: tuple) -> tuple[tuple[float, float], tuple[float, float]]:
@@ -121,12 +171,13 @@ def _design(x: np.ndarray, y: np.ndarray, order: int, center, scale) -> np.ndarr
     return np.stack([u**i * v**j for i, j in terms(order)], axis=-1)
 
 
-def evaluate(model: BackgroundModel, shape: tuple, step: int = 1) -> np.ndarray:
+def evaluate(model: BackgroundModel, shape: tuple, step: int = 1, rows: tuple | None = None) -> np.ndarray:
     """The model on a frame of `shape` (rows, cols); with `step` > 1 at the
-    centres of step x step bins (for a binned display)."""
+    centres of step x step bins (for a binned display); with `rows`
+    (start, stop) only those rows (step 1)."""
     ny, nx = shape
     x = np.arange(nx // step) * step + (step - 1) / 2
-    y = np.arange(ny // step) * step + (step - 1) / 2
+    y = np.arange(ny // step) * step + (step - 1) / 2 if rows is None else np.arange(*rows, dtype=float)
     u = (x - model.center[0]) / model.scale[0]
     v = (y - model.center[1]) / model.scale[1]
     out = np.zeros((len(y), len(x)), dtype=np.float32)
@@ -209,25 +260,63 @@ class Blocks:
     y: np.ndarray
     values: np.ndarray  # median of each block's background pixels
     used: np.ndarray = field(default=None)  # blocks the last fit kept (after clipping)
+    reference: np.ndarray | None = None  # relative mode: the reference's median over the same pixels
+    size: int = BLOCK  # side of the blocks, in pixels
 
 
-def block_medians(data: np.ndarray, keep: np.ndarray, block: int = BLOCK) -> Blocks:
+def _block_cubes(data: np.ndarray, keep: np.ndarray, block: int, by: int, bx: int) -> np.ndarray:
+    cut = np.where(keep, data, np.nan)[: by * block, : bx * block]
+    return cut.reshape(by, block, bx, block).transpose(0, 2, 1, 3).reshape(by, bx, block * block)
+
+
+def block_medians(data: np.ndarray, keep: np.ndarray, block: int = BLOCK, reference: np.ndarray | None = None) -> Blocks:
     """Median of the background pixels in every block x block block; blocks
-    with less than half of their pixels background are left out."""
+    with less than half of their pixels background are left out. With a
+    `reference` (frame of the same shape), also its median over the same
+    pixels of each block."""
     ny, nx = data.shape
     by, bx = ny // block, nx // block
     if by == 0 or bx == 0:  # smaller than a block: one block of everything
         block, by, bx = min(ny, nx), 1, 1
-    cut = np.where(keep, data, np.nan)[: by * block, : bx * block]
-    cubes = cut.reshape(by, block, bx, block).transpose(0, 2, 1, 3).reshape(by, bx, block * block)
+    if reference is not None:  # the same pixels in both
+        keep = keep & np.isfinite(reference) & np.isfinite(data)
+    cubes = _block_cubes(data, keep, block, by, bx)
     counts = np.isfinite(cubes).sum(axis=2)
     good = counts >= block * block / 2
     values = np.full((by, bx), np.nan, dtype=np.float64)
     if good.any():
         values[good] = np.nanmedian(cubes[good], axis=1)
+    paired = None
+    if reference is not None:
+        ref_cubes = _block_cubes(reference, keep, block, by, bx)
+        paired = np.full((by, bx), np.nan, dtype=np.float64)
+        if good.any():
+            paired[good] = np.nanmedian(ref_cubes[good], axis=1)
+        paired = paired[good]
     yy, xx = np.mgrid[0:by, 0:bx]
     centres = lambda i: i * block + (block - 1) / 2  # noqa: E731
-    return Blocks(data.shape, centres(xx[good]), centres(yy[good]), values[good])
+    return Blocks(data.shape, centres(xx[good]), centres(yy[good]), values[good], reference=paired, size=block)
+
+
+def _clipped_lstsq(design: np.ndarray, values: np.ndarray, kappa: float, iterations: int):
+    """Least squares with iterative kappa-sigma clipping about the median
+    residual (sigma from the MAD): coefficients, blocks used, scatter."""
+    used = np.ones(len(values), dtype=bool)
+    coefficients = np.zeros(design.shape[1])
+    rms = float("nan")
+    for _ in range(iterations):
+        coefficients, *_ = np.linalg.lstsq(design[used], values[used], rcond=None)
+        residual = values - design @ coefficients
+        # about the median residual: bright sources pull a first least-squares fit up
+        centre = float(np.median(residual[used]))
+        rms = 1.4826 * float(np.median(np.abs(residual[used] - centre)))
+        if not rms > 0:
+            break
+        new = np.abs(residual - centre) <= kappa * rms
+        if new.sum() < design.shape[1] or np.array_equal(new, used):
+            break
+        used = new
+    return coefficients, used, rms
 
 
 def fit(blocks: Blocks, order: int, kappa: float = KAPPA, iterations: int = 10) -> BackgroundModel:
@@ -237,23 +326,175 @@ def fit(blocks: Blocks, order: int, kappa: float = KAPPA, iterations: int = 10) 
     if len(blocks.values) < len(terms(order)):
         raise ValueError(f"only {len(blocks.values)} background blocks: too few for {ORDERS.get(order, order)}")
     design = _design(blocks.x, blocks.y, order, center, scale)
-    used = np.ones(len(blocks.values), dtype=bool)
-    coefficients = np.zeros(len(terms(order)))
-    rms = float("nan")
-    for _ in range(iterations):
-        coefficients, *_ = np.linalg.lstsq(design[used], blocks.values[used], rcond=None)
-        residual = blocks.values - design @ coefficients
-        # about the median residual: bright sources pull a first least-squares fit up
-        centre = float(np.median(residual[used]))
-        rms = 1.4826 * float(np.median(np.abs(residual[used] - centre)))
-        if not rms > 0:
-            break
-        new = np.abs(residual - centre) <= kappa * rms
-        if new.sum() < len(terms(order)) or np.array_equal(new, used):
-            break
-        used = new
+    coefficients, used, rms = _clipped_lstsq(design, blocks.values, kappa, iterations)
     blocks.used = used
     return BackgroundModel(order, [float(c) for c in coefficients], center, scale, rms, int(used.sum()))
+
+
+def fit_relative(blocks: Blocks, order: int, kappa: float = KAPPA, iterations: int = 10) -> BackgroundModel:
+    """
+    A frame against the reference: block medians ``frame = s * reference +
+    offset``, the offset a polynomial of `order`, with the clipping of `fit`.
+    The model's polynomial is the offset, ``ref_scale`` the scale s. A
+    reference without structure (all blocks alike) cannot tell the scale
+    from the offset: then s = 1 (also with no block to spare for it).
+    """
+    if blocks.reference is None:
+        raise ValueError("the blocks have no reference medians")
+    center, scale = _frame_geometry(blocks.shape)
+    if len(blocks.values) < len(terms(order)):
+        raise ValueError(f"only {len(blocks.values)} blocks: too few for {ORDERS.get(order, order)}")
+    design = _design(blocks.x, blocks.y, order, center, scale)
+    ref = blocks.reference
+    middle = float(np.median(ref))
+    spread = 1.4826 * float(np.median(np.abs(ref - middle)))
+    # a scale needs a reference with structure, and one block more than the polynomial
+    if spread > 1e-6 * max(1.0, abs(middle)) and len(blocks.values) > len(terms(order)):
+        # the reference about its median: its column then hardly overlaps the constant one
+        coefficients, used, rms = _clipped_lstsq(np.column_stack([design, ref - middle]), blocks.values, kappa,
+                                                 iterations)
+        s = float(coefficients[-1])
+        coefficients = coefficients[:-1].copy()
+        coefficients[0] -= s * middle
+    else:
+        s = 1.0
+        coefficients, used, rms = _clipped_lstsq(design, blocks.values - ref, kappa, iterations)
+    blocks.used = used
+    return BackgroundModel(order, [float(c) for c in coefficients], center, scale, rms, int(used.sum()), s)
+
+
+def combined(model: BackgroundModel, reference_background: BackgroundModel | None) -> BackgroundModel:
+    """
+    What is subtracted from a frame: a per-frame model as it is; a relative
+    one as ``offset + scale * reference background``, a plain polynomial
+    (without a reference background: the offset alone, which matches the
+    frame's background to the reference's).
+    """
+    if not model.relative:
+        return model
+    if reference_background is None:
+        return BackgroundModel(model.order, list(model.coefficients), model.center, model.scale, model.rms,
+                               model.nblocks)
+    if not (np.allclose(model.center, reference_background.center)
+            and np.allclose(model.scale, reference_background.scale)):
+        raise ValueError("the frame and the reference are not the same size: resample them again")
+    order = max(model.order, reference_background.order)
+    coefficients = np.zeros(len(terms(order)))
+    coefficients[: len(model.coefficients)] += model.coefficients
+    coefficients[: len(reference_background.coefficients)] += model.ref_scale * np.asarray(
+        reference_background.coefficients)
+    return BackgroundModel(order, [float(c) for c in coefficients], model.center, model.scale, model.rms,
+                           model.nblocks)
+
+
+# -------------------------------------------------------------- reference
+
+
+def check_grid(reference_header, frame_header, name: str = "the reference"):
+    """ValueError unless the reference and the frame share size and WCS (the
+    same grid of the resampling)."""
+    for key in GRID_KEYS:
+        a, b = reference_header.get(key, 0.0), frame_header.get(key, 0.0)
+        if not np.isclose(float(a), float(b), rtol=1e-9, atol=1e-12):
+            raise ValueError(f"{name} is not on the frames' grid ({key} {a} != {b}): resample with the same "
+                             "centre, size and pixel scale")
+
+
+def _normalizing_model(blocks: Blocks) -> BackgroundModel | None:
+    for order in (1, 0):
+        try:
+            return fit_relative(blocks, order)
+        except ValueError:
+            continue
+    return None
+
+
+def build_reference(frames: list, out, rows: int = REFERENCE_ROWS, iterations: int = REFERENCE_ITERATIONS) -> Path:
+    """
+    The median of the resampled `frames`, pixel by pixel over the frames
+    that cover the pixel (weight > 0); NaN where none does. Then
+    `iterations` times: every frame matched to that median ((frame -
+    offset) / scale, a linear-gradient relative fit) and the median taken
+    again. Read a band of `rows` rows at a time, so a few frames' worth of
+    memory is enough. All frames must cover the same grid
+    (astroreduce.resampling).
+    """
+    frames, out = [Path(f) for f in frames], Path(out)
+    headers = [fits.getheader(f) for f in frames]
+    shape = (int(headers[0]["NAXIS2"]), int(headers[0]["NAXIS1"]))
+    for frame, header in zip(frames, headers):
+        if (int(header["NAXIS2"]), int(header["NAXIS1"])) != shape:
+            raise ValueError(f"{frame.name} is not the size of {frames[0].name}: not on the full grid "
+                             "(resampled before astroreduce 0.2.1?) - run the resampling again")
+    models: list = [None] * len(frames)
+    done = 0
+    for done in range(iterations + 1):
+        reference = _median(frames, shape, rows, models)
+        if done == iterations or len(frames) < 2:
+            break
+        models = [_normalizing_model(relative_blocks(f, reference)[2]) for f in frames]
+        if all(m is None for m in models):
+            break
+    header = headers[0].copy()
+    for key in (SUBTRACTED_KEY, "BKGORDER", "BKGRMS", "BKGMODE", "BKGSCALE", "BZERO", "BSCALE"):
+        header.remove(key, ignore_missing=True, remove_all=True)
+    header["NCOMBINE"] = (len(frames), "resampled frames in the median")
+    header["HISTORY"] = (f"astroreduce background reference: median of {len(frames)} resampled frames, "
+                         f"matched to it {done} times")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fits.writeto(out, reference, header, overwrite=True)
+    logger.info(f"background reference: median of {len(frames)} frames ({done} times matched) -> {out}")
+    return out
+
+
+def _median(frames: list, shape: tuple, rows: int, models: list) -> np.ndarray:
+    """The pixel-by-pixel median of the covered frames, each as (frame -
+    offset) / scale of its relative model (as it is without one)."""
+    reference = np.full(shape, np.nan, dtype=np.float32)
+    images = [fits.open(f, memmap=True) for f in frames]
+    weights = [fits.open(weight_name(f), memmap=True) if weight_name(f).exists() else None for f in frames]
+    try:
+        for start in range(0, shape[0], rows):
+            stop = min(start + rows, shape[0])
+            band = np.empty((len(frames), stop - start, shape[1]), dtype=np.float32)
+            for k, (image, weight) in enumerate(zip(images, weights)):
+                band[k] = image[0].data[start:stop]
+                model = models[k]
+                if model is not None:
+                    band[k] -= evaluate(model, shape, rows=(start, stop))
+                    if model.ref_scale and model.ref_scale > 0:
+                        band[k] /= np.float32(model.ref_scale)
+                if weight is not None:
+                    band[k][weight[0].data[start:stop] <= 0] = np.nan
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN pixels: no frame covers them
+                reference[start:stop] = np.nanmedian(band, axis=0)
+    finally:
+        for hdul in images + [w for w in weights if w is not None]:
+            hdul.close()
+    return reference
+
+
+def load_reference(path, source_mask=None) -> tuple[np.ndarray, np.ndarray, fits.Header]:
+    """The reference, the pixels for its own background (finite, source mask
+    1) and its header."""
+    data, header = fits.getdata(path, header=True)
+    data = np.asarray(data, dtype=np.float32)
+    keep = np.isfinite(data)
+    if source_mask is not None:
+        mask, mask_header = fits.getdata(source_mask, header=True)
+        keep &= source_mask_for(mask, mask_header, header)
+    return data, keep, header
+
+
+def relative_blocks(frame, reference: np.ndarray) -> tuple[np.ndarray, np.ndarray, Blocks]:
+    """A frame's data, its covered pixels and its block medians paired with
+    the reference's (all covered pixels: no source mask)."""
+    data = np.asarray(fits.getdata(frame), dtype=np.float32)
+    if data.shape != reference.shape:
+        raise ValueError(f"{Path(frame).name} is not the size of the reference: run the resampling again")
+    covered = coverage(frame, data)
+    return data, covered, block_medians(data, covered, reference=reference)
 
 
 # --------------------------------------------------------- models.yaml
@@ -268,24 +509,43 @@ def load_models(path) -> dict[str, BackgroundModel]:
     return {name: BackgroundModel.from_dict(model) for name, model in (data.get("frames") or {}).items()}
 
 
-def save_models(path, models: dict[str, BackgroundModel], source_mask=None):
+def load_reference_background(path) -> BackgroundModel | None:
+    """The reference's background model from models.yaml (relative mode), or None."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    model = (yaml.safe_load(path.read_text()) or {}).get("reference_background")
+    return BackgroundModel.from_dict(model) if model else None
+
+
+def save_models(path, models: dict[str, BackgroundModel], source_mask=None, reference=None,
+                reference_background: BackgroundModel | None = None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"source_mask": str(source_mask) if source_mask else None, "block": BLOCK,
-            "frames": {name: model.to_dict() for name, model in sorted(models.items())}}
+    data = {"mode": "relative" if reference else "frame",
+            "source_mask": str(source_mask) if source_mask else None, "block": BLOCK}
+    if reference:
+        data["reference"] = str(reference)
+        if Path(reference).is_symlink():  # a reference file of another night, linked
+            data["reference_file"] = str(Path(reference).resolve())
+        data["reference_background"] = reference_background.to_dict() if reference_background else None
+    data["frames"] = {name: model.to_dict() for name, model in sorted(models.items())}
     path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 
 # --------------------------------------------------------------- subtract
 
 
-def subtract(frames: list, models: dict[str, BackgroundModel]) -> int:
+def subtract(frames: list, models: dict[str, BackgroundModel],
+             reference_background: BackgroundModel | None = None) -> int:
     """Every frame's model subtracted from it in place (where its weight is
     > 0); frames already subtracted or without a model are left as they are.
-    Returns how many were subtracted."""
+    Relative models: their offset plus scale x `reference_background`
+    (`combined`). Returns how many were subtracted."""
     done = 0
     for frame in map(Path, frames):
-        model = models.get(frame.name)
+        fitted = models.get(frame.name)
+        model = combined(fitted, reference_background) if fitted is not None else None
         if model is None:
             logger.warning(f"background: no model for {frame.name}: left as it is")
             continue
@@ -305,9 +565,15 @@ def subtract(frames: list, models: dict[str, BackgroundModel]) -> int:
             for k, c in enumerate(model.coefficients):
                 header[f"BKGC{k}"] = (c, "background polynomial coefficient")
             header["BKGRMS"] = (model.rms, "scatter of the block medians about the model")
+            header["BKGMODE"] = ("relative" if fitted.relative else "frame", "background fitted per frame or relative")
+            if fitted.relative:
+                header["BKGSCALE"] = (fitted.ref_scale, "frame / reference scale of the relative fit")
             header["HISTORY"] = f"background subtracted: {model.describe()}"
+            if fitted.relative:
+                header["HISTORY"] = f"relative fit: {fitted.describe()}"
         done += 1
-        logger.info(f"background: {frame.name} - {model.describe()}")
+        logger.info(f"background: {frame.name} - {model.describe()}"
+                    + (f" (scale {fitted.ref_scale:.4f})" if fitted.relative else ""))
     return done
 
 
@@ -340,10 +606,33 @@ def fit_all(frames: list, order: int, source_mask=None) -> dict[str, BackgroundM
     return models
 
 
+def fit_all_relative(frames: list, reference, order: int, ref_order: int,
+                     source_mask=None) -> tuple[dict[str, BackgroundModel], BackgroundModel]:
+    """Relative models of `order` for every frame and the reference's
+    background of `ref_order`, without the window."""
+    data, keep, header = load_reference(reference, source_mask)
+    check_grid(header, fits.getheader(frames[0]), f"the reference {Path(reference).name}")
+    try:
+        reference_background = fit(block_medians(data, keep), ref_order)
+        logger.info(f"background reference: {reference_background.describe()}")
+    except ValueError as exc:
+        reference_background = None
+        logger.warning(f"background reference: no fit ({exc}) - the frames only get matched to the reference")
+    models = {}
+    for frame in frames:
+        *_, blocks = relative_blocks(frame, data)
+        models[Path(frame).name] = model = fit_relative(blocks, order)
+        logger.info(f"background fit: {Path(frame).name} - {model.describe()}")
+    return models, reference_background
+
+
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m astroreduce.background", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    mask = commands.add_parser("mask", help="move the maskfits source mask of the first frame to --out")
+    ref = commands.add_parser("reference", help="the median of the resampled frames (relative mode)")
+    ref.add_argument("frames", nargs="+", type=Path)
+    ref.add_argument("--out", type=Path, required=True)
+    mask = commands.add_parser("mask", help="move the maskfits source mask of the frame (or reference) to --out")
     mask.add_argument("frame", type=Path)
     mask.add_argument("--out", type=Path, required=True)
     fitting = commands.add_parser("fit", help="fit a background model to every frame (window)")
@@ -352,6 +641,10 @@ def main(argv: list | None = None) -> int:
     fitting.add_argument("--mask", type=Path, default=None, help="source mask (1 = background)")
     fitting.add_argument("--auto", action="store_true", help=f"no window: accept a model of --order for every frame")
     fitting.add_argument("--order", type=int, default=DEFAULT_ORDER, choices=sorted(ORDERS))
+    fitting.add_argument("--reference", type=Path, default=None,
+                         help="relative mode: fit every frame against this reference (median of the frames)")
+    fitting.add_argument("--ref-order", type=int, default=DEFAULT_ORDER, choices=sorted(ORDERS),
+                         help="--auto: order of the reference's background")
     sub = commands.add_parser("subtract", help="subtract the models of models.yaml from the frames")
     sub.add_argument("frames", nargs="+", type=Path)
     sub.add_argument("--models", type=Path, required=True)
@@ -369,21 +662,38 @@ def main(argv: list | None = None) -> int:
     if not frames:
         print("background: no resampled frames (*.resamp.fits)")
         return 1
+    if args.command == "reference":
+        try:
+            build_reference(frames, args.out)
+        except ValueError as exc:
+            print(f"ERROR background: {exc}")
+            return 1
+        print(f"background reference: median of {len(frames)} frames -> {args.out}")
+        return 0
     if args.command == "fit":
         mask = args.mask if args.mask is not None and args.mask.exists() else None
-        if args.auto or os.environ.get(AUTO_ENV) == "1":
-            models = fit_all(frames, args.order, mask)
-        else:
-            from .background_window import run_window
+        reference_background = None
+        try:
+            if args.auto or os.environ.get(AUTO_ENV) == "1":
+                if args.reference is not None:
+                    models, reference_background = fit_all_relative(frames, args.reference, args.order,
+                                                                    args.ref_order, mask)
+                else:
+                    models = fit_all(frames, args.order, mask)
+            else:
+                from .background_window import run_window
 
-            models = run_window(frames, mask, args.models)
-        save_models(args.models, models, mask)
+                models, reference_background = run_window(frames, mask, args.models, args.reference)
+        except ValueError as exc:
+            print(f"ERROR background: {exc}")
+            return 1
+        save_models(args.models, models, mask, args.reference, reference_background)
         missing = len(frames) - len(models)
         print(f"background models: {len(models)} of {len(frames)} frames -> {args.models}"
               + (f" ({missing} without a model keep their background)" if missing else ""))
         return 0
     models = load_models(args.models)
-    done = subtract(frames, models)
+    done = subtract(frames, models, load_reference_background(args.models))
     print(f"background subtracted from {done} of {len(frames)} frames")
     return 0
 

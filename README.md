@@ -179,7 +179,42 @@ After the WCS step the frames go through three tabs, in this order:
    - **Image Size**: in pixels; `auto` = everything the frames cover.
    - **Resampling Method**: LANCZOS3 (default), LANCZOS2/4, BILINEAR, NEAREST.
 2. **Background**: the background of every resampled frame is fitted and
-   subtracted (`astroreduce.background`, needs maskfits):
+   subtracted (`astroreduce.background`, needs maskfits), in one of two
+   **Modes**:
+
+   **Relative to a reference** (default), also for a target that fills the
+   frame, where no frame has empty sky to fit:
+   - The **reference** is the median of all resampled frames
+     (`background/reference.fits`). Each frame is matched to the median by
+     its scale and offset, and the median is taken again (twice), since a
+     plain median of frames with different skies and transparency mixes them
+     unevenly. The reference is kept after the run, also with Delete tmp files.
+   - Or **Reference**: a file, e.g. another night's
+     `background/reference.fits`. All nights fitted against one reference
+     match each other. It must be on the same grid (same RA / Dec, Image Size
+     and pixel scale in Resampling), which is checked. It is linked into the
+     run as `background/external_reference.fits`.
+   - maskfits opens on the reference: mask the sources, quick export, close.
+     This mask only sets the **reference background**: one polynomial
+     (constant or linear gradient) fitted to the reference's unmasked pixels,
+     once for all frames.
+   - The **background window** fits each frame against the reference:
+     `frame = scale x reference + offset`, the offset a constant or linear
+     gradient, fitted to 64 x 64 px block medians of all covered pixels
+     (no source mask). The target is in the frame and in the reference
+     alike, so it cancels, and its range of brightness pins down the scale
+     (transparency). The panels show the light, the background that will be
+     subtracted (offset + scale x reference background) and the residual of
+     the fit (light - scale x reference - offset), which is noise wherever the
+     fit holds, on the target too. **Show Clipped Blocks** (M) masks the
+     blocks the clipping rejected (satellites, variable stars, ...).
+   - Subtracted: offset + scale x reference background (`BKGMODE =
+     'relative'`, `BKGSCALE` in the header). Every frame then holds scale x
+     (target + what the reference background leaves): the backgrounds match.
+     Only the absolute level stays as good as the reference background, which
+     matters when even the reference has no empty sky.
+
+   **Per frame**, for fields with plenty of empty sky:
    - maskfits opens on the first resampled frame: mask its sources yourself
      (draw, or maskfits' automask), **quick export** (Ctrl+S), close maskfits.
      The mask goes to `background/source_mask.fits` and applies to every
@@ -190,16 +225,21 @@ After the WCS step the frames go through three tabs, in this order:
      model) at the bottom (light and residual in the same colormap). Pick
      **Constant** or **Linear gradient**; the model is fitted to the medians
      of 64 x 64 px blocks of the unmasked pixels with 3-sigma clipping.
-     **Show Mask** (M) shows or hides the source mask. **Accept** (Return)
-     loads the next frame, **Back** (Backspace) the one before. The models go
-     into `background/models.yaml` after every frame; closing the window early
-     leaves the remaining frames as they are.
-   - The models are subtracted from `resampled/*.resamp.fits` in place
-     (`BKGSUB = T` and the coefficients `BKGC0..` in the header, so a rerun
-     never subtracts twice).
+     **Show Mask** (M) shows or hides the source mask.
+
+   In both modes, **Accept** (Return) loads the next frame and **Back**
+   (Backspace) the one before. The models go into `background/models.yaml`
+   after every frame; closing the window early leaves the remaining frames
+   as they are. The models are subtracted from `resampled/*.resamp.fits` in
+   place (`BKGSUB = T` and the coefficients `BKGC0..` in the header, so a
+   rerun never subtracts twice). Run configs from before 0.3 (no mode) fit
+   per frame.
 
    Without the window: `python -m astroreduce.background fit --auto --order 1
-   --models background/models.yaml resampled/*.resamp.fits`.
+   [--reference background/reference.fits --ref-order 0] --models
+   background/models.yaml resampled/*.resamp.fits` (the reference from
+   `python -m astroreduce.background reference --out background/reference.fits
+   resampled/*.resamp.fits`).
 3. **Coadd**: SWarp (`astromatic/coadd.sh`) stacks the resampled frames onto
    exactly that grid (no second resampling, no background subtraction) into
    `coadd/<work dir>.fits` plus its weight map `coadd/<work dir>.weight.fits`.
