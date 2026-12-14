@@ -7,7 +7,10 @@ SExtractor and SWarp use.
   (satellite mode). Quick export (Ctrl+S) the mask of every frame with a
   satellite trail or anything else to leave out, then close maskfits: the
   masks are multiplied onto the weight maps (all 1 to start with when the hot
-  pixels are off) and the run goes on."""
+  pixels are off) and the run goes on.
+* Saturated Pixels: pixels of a raw light at or above the saturation level
+  get weight 0 in its first weight map. The level defaults to the camera
+  profile's ``saturation`` (ADU) and can be changed here."""
 
 from __future__ import annotations
 
@@ -18,13 +21,15 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QCheckBox, QLabel
+from PySide6.QtWidgets import QAbstractSpinBox, QCheckBox, QHBoxLayout, QLabel, QSpinBox
 
 from .base import CollapsibleSection
 
 ENABLED_KEY = "pipeline/mask_enabled"
 HOTPIXEL_KEY = "pipeline/mask_hotpixel"
 SATELLITES_KEY = "pipeline/mask_satellites"
+SATURATED_KEY = "pipeline/mask_saturated"
+SATURATED_DEFAULT = True
 MASK_DEFAULT_ENABLED = True
 HOTPIXEL_DEFAULT = True  # use the Hot Pixel menu's mask
 
@@ -83,14 +88,43 @@ class MaskTab(CollapsibleSection):
         self.maskfits_label.setObjectName("panelTitle")
         self.maskfits_label.setWordWrap(True)
 
+        self.saturated_check = QCheckBox("Saturated Pixels")
+        self.saturated_check.setChecked(self._settings.value(SATURATED_KEY, SATURATED_DEFAULT, type=bool))
+        self.saturated_check.setToolTip(
+            "Pixels of a raw light at or above the saturation level get weight 0: their true value is "
+            "unknown, so they never enter the catalogues or the stack"
+        )
+        self.saturated_check.toggled.connect(lambda on: self._settings.setValue(SATURATED_KEY, on))
+        self.saturated_check.toggled.connect(self._update_saturation_row)
+        self.saturation_spin = QSpinBox()
+        self.saturation_spin.setRange(0, 2_000_000_000)
+        self.saturation_spin.setSpecialValueText("not set")
+        self.saturation_spin.setSuffix(" ADU")
+        self.saturation_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.saturation_spin.setToolTip("Raw value at and above which a pixel counts as saturated")
+        self.saturation_spin.valueChanged.connect(self._update_saturation_label)
+        self.saturation_label = QLabel("")
+        self.saturation_label.setObjectName("panelTitle")
+        self.saturation_label.setWordWrap(True)
+        self._saturation_row = QHBoxLayout()
+        level = QLabel("Level")
+        self._saturation_row.addWidget(level)
+        self._saturation_row.addWidget(self.saturation_spin, 1)
+        self._profile_saturation = None
+
         self.body_layout.addWidget(self.hotpixel_check)
         self.body_layout.addWidget(self.hotpixel_label)
         self.body_layout.addWidget(self.satellites_check)
         self.body_layout.addWidget(self.maskfits_label)
+        self.body_layout.addWidget(self.saturated_check)
+        self.body_layout.addLayout(self._saturation_row)
+        self.body_layout.addWidget(self.saturation_label)
+        self._saturation_level_label = level
 
         self.maskfits = find_maskfits()
         self.set_hotpixel_mask(None)
         self._update_maskfits_label()
+        self.set_saturation_default(None)
 
     def set_hotpixel_mask(self, path):
         """Show the current mask of the Hot Pixel menu."""
@@ -108,6 +142,39 @@ class MaskTab(CollapsibleSection):
             self.maskfits_label.setText("maskfits not found - pip install maskfits")
         self.maskfits_label.setVisible(self.satellites_check.isChecked())
 
+    def set_saturation_default(self, level):
+        """The camera profile's saturation level (ADU, or None): the level
+        whenever a camera profile is loaded."""
+        self._profile_saturation = int(level) if level else None
+        self.saturation_spin.setValue(self._profile_saturation or 0)
+        self._update_saturation_label()
+        self._update_saturation_row()
+
+    def _update_saturation_label(self):
+        value = self.saturation_spin.value()
+        if self._profile_saturation is None:
+            text = "no saturation level in the camera profile" + ("" if value else " - set one")
+        elif value == self._profile_saturation:
+            text = "from the camera profile"
+        else:
+            text = f"camera profile: {self._profile_saturation} ADU"
+        self.saturation_label.setText(text)
+
+    def _update_saturation_row(self):
+        on = self.saturated_check.isChecked()
+        for widget in (self._saturation_level_label, self.saturation_spin, self.saturation_label):
+            widget.setVisible(on)
+
+    def saturation(self) -> int | None:
+        """The saturation level of the run (ADU), None when Saturated Pixels
+        is off or no level is set."""
+        if not (self.is_active() and self.saturated_check.isChecked()):
+            return None
+        return self.saturation_spin.value() or None
+
+    def mask_saturated(self) -> bool:
+        return self.is_active() and self.saturated_check.isChecked()
+
     def use_hotpixels(self) -> bool:
         return self.is_active() and self.hotpixel_check.isChecked()
 
@@ -118,5 +185,7 @@ class MaskTab(CollapsibleSection):
         return {
             "hotpixel": self.hotpixel_check.isChecked(),
             "satellites": self.satellites_check.isChecked(),
+            "saturated": self.saturated_check.isChecked(),
+            "saturation": self.saturation_spin.value() or None,
             "maskfits": self.maskfits,
         }

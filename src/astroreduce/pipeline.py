@@ -166,6 +166,27 @@ def _hotpixel_mask(config: dict) -> Path | None:
     return path
 
 
+def saturation_level(config: dict) -> float | None:
+    """Mask tab on with Saturated Pixels ticked: the level (raw ADU) at and
+    above which a light's pixels get weight 0 - the tab's value, else the
+    camera profile's ``saturation``. None when the option is off."""
+    mask = config.get("mask") or {}
+    if not (mask.get("enabled", True) and mask.get("saturated")):
+        return None
+    level = mask.get("saturation")
+    if level is None and config.get("camera_profile"):
+        level = (load_profile(config["camera_profile"]) or {}).get("saturation")
+    if level is None:
+        raise PipelineError(
+            "Saturated Pixels needs a saturation level: set it in the Mask tab "
+            "or as 'saturation' (ADU) in the camera profile"
+        )
+    level = float(level)
+    if level <= 0:
+        raise PipelineError(f"saturation level must be > 0 ADU, not {level:g}")
+    return level
+
+
 def mask_satellites(config: dict) -> bool:
     """Mask tab on with Mask Satellites ticked: maskfits opens after the
     reduction (pipeline.sh) and its masks go onto the weight maps."""
@@ -197,6 +218,7 @@ class _Run:
         self.prefix = camera_prefix(config)
         self.hotpixel_mask = _hotpixel_mask(config)
         self.mask_satellites = mask_satellites(config)
+        self.saturation = saturation_level(config)
         self._df = None
 
     # --- helpers ---
@@ -320,12 +342,13 @@ class _Run:
     def _hotpixel_weights(self, staged: list) -> list:
         """The weight map of every staged light (raw size, right after
         renaming), cropped like the lights: a copy of the hot-pixel mask, or
-        all 1 when only maskfits masks come later (Mask Satellites); [] with
-        neither."""
-        if self.hotpixel_mask is None and not self.mask_satellites:
+        all 1 when only maskfits masks come later (Mask Satellites); with
+        Saturated Pixels the raw frame's saturated pixels weight 0 too; []
+        with none of these."""
+        if self.hotpixel_mask is None and not self.mask_satellites and self.saturation is None:
             return []
         try:
-            weights = write_weights(staged, self.hotpixel_mask, self.tmp_dir / "weights")
+            weights = write_weights(staged, self.hotpixel_mask, self.tmp_dir / "weights", saturation=self.saturation)
         except ValueError as exc:
             raise PipelineError(str(exc)) from exc
         rows, cols = self.crop
@@ -477,22 +500,31 @@ def default_nproc() -> int:
 def shell_settings(config: dict, python: str | None = None) -> str:
     """
     The run settings pipeline.sh needs, as bash assignments (it evals them):
-    NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, COADD, COADD_ARGS (array),
-    KEEP_RESAMPLED, MASK_SATELLITES, MASKFITS and RUN_LABEL.
+    NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, RESAMPLE, RESAMPLE_ARGS (array),
+    BACKGROUND, COADD, COADD_ARGS (array), KEEP_RESAMPLED, MASK_SATELLITES,
+    MASKFITS and RUN_LABEL.
 
     Config keys: ``nproc``, ``wcs`` (the WCS tab: ``{"enabled", "server"}``
     or a bool; default off), ``refcat_dir``, ``resampling`` (the Resampling
-    tab: ``{"enabled", "ra", "dec", "width", "height", "method", "combine"}``
-    or a bool; default off), ``delete_tmp`` (False keeps SWarp's resampled
-    frames) and ``mask`` (the Mask tab: ``{"enabled", "satellites",
-    "maskfits"}``; maskfits = the program to run, default ``maskfits``).
+    tab: ``{"enabled", "ra", "dec", "width", "height", "method"}`` or a bool;
+    default off), ``background`` (the Background tab: ``{"enabled"}`` or a
+    bool; default off), ``coadd`` (the Coadd tab: ``{"enabled", "combine"}``
+    or a bool; missing in configs from before 0.2, where ``resampling`` also
+    meant the stack: then it follows ``resampling``), ``delete_tmp`` (False
+    keeps the resampled frames after the coadd) and ``mask`` (the Mask tab:
+    ``{"enabled", "satellites", "maskfits"}``; maskfits = the program to
+    run, default ``maskfits``).
     """
     from .refcat import DEFAULT_REFCAT_DIR, DEFAULT_SERVER
 
     wcs = config.get("wcs") or {}
     wcs = wcs if isinstance(wcs, dict) else {"enabled": bool(wcs)}
-    resampling = config.get("resampling") or {}
-    resampling = resampling if isinstance(resampling, dict) else {"enabled": bool(resampling)}
+    resampling = _step(config, "resampling")
+    background = _step(config, "background")
+    if "coadd" in config:
+        coadd = _step(config, "coadd")
+    else:  # before 0.2 the Resampling tab also stacked, with its own combine type
+        coadd = {"enabled": resampling.get("enabled"), "combine": resampling.get("combine")}
     exptime = f"{config.get('exptime')}s" if config.get("exptime") is not None else ""
     label = " ".join(str(x) for x in (config.get("object"), config.get("filter"), exptime) if x)
     values = {
@@ -500,14 +532,17 @@ def shell_settings(config: dict, python: str | None = None) -> str:
         "SOLVE_WCS": 1 if wcs.get("enabled") else 0,
         "REF_SERVER": wcs.get("server") or DEFAULT_SERVER,
         "REFCAT_DIR": str(config.get("refcat_dir") or DEFAULT_REFCAT_DIR),
-        "COADD": 1 if resampling.get("enabled") else 0,
+        "RESAMPLE": 1 if resampling.get("enabled") else 0,
+        "BACKGROUND": 1 if background.get("enabled") else 0,
+        "COADD": 1 if coadd.get("enabled") else 0,
         "KEEP_RESAMPLED": 0 if config.get("delete_tmp", True) else 1,
         "MASK_SATELLITES": 1 if mask_satellites(config) else 0,
         "MASKFITS": (config.get("mask") or {}).get("maskfits") or "maskfits",
         "RUN_LABEL": label or "-",
     }
     lines = [f"{key}={shlex.quote(str(value))}" for key, value in values.items()]
-    lines.append(f"COADD_ARGS=({' '.join(shlex.quote(a) for a in _swarp_args(resampling))})")
+    lines.append(f"RESAMPLE_ARGS=({' '.join(shlex.quote(a) for a in _resample_args(resampling))})")
+    lines.append(f"COADD_ARGS=({' '.join(shlex.quote(a) for a in _coadd_args(coadd))})")
     return "\n".join(lines)
 
 
@@ -516,8 +551,14 @@ def command(pipeline_dir, python: str | None = None) -> list:
     return ["bash", str(PIPELINE_SH), str(Path(pipeline_dir)), "--python", python or sys.executable]
 
 
-def _swarp_args(resampling: dict) -> list:
-    """swarp.sh options from the Resampling tab's settings."""
+def _step(config: dict, key: str) -> dict:
+    """A step's settings in the config: a dict, or a bool for just on/off."""
+    value = config.get(key) or {}
+    return value if isinstance(value, dict) else {"enabled": bool(value)}
+
+
+def _resample_args(resampling: dict) -> list:
+    """resample.sh options from the Resampling tab's settings."""
     args = []
     if resampling.get("ra") and resampling.get("dec"):
         args += ["--center", f"{resampling['ra']},{resampling['dec']}"]
@@ -526,9 +567,12 @@ def _swarp_args(resampling: dict) -> list:
         args += ["--size", f"{width or height},{height or width}"]
     if resampling.get("method"):
         args += ["--resampling", str(resampling["method"]).upper()]
-    if resampling.get("combine"):
-        args += ["--combine", str(resampling["combine"]).upper()]
     return args
+
+
+def _coadd_args(coadd: dict) -> list:
+    """coadd.sh options from the Coadd tab's settings."""
+    return ["--combine", str(coadd["combine"]).upper()] if coadd.get("combine") else []
 
 
 def _print_progress(step: int, total: int, text: str):

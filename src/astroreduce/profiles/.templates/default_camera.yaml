@@ -4,6 +4,7 @@ sensor: null
 pixel_size: null
 bit_depth: null
 gain: null  # e-/ADU (not the camera's GAIN setting)
+saturation: null  # raw ADU at and above which a pixel is saturated
 rgb: false
 size:
   rows: null

@@ -6,6 +6,9 @@ bit_depth: 16
 # e-/ADU, not the camera's GAIN setting: QHY datasheet, readout mode 1
 # ('High Gain 16BIT') at GAIN = 56 (0.355 at 55, 0.301 at 60)
 gain: 0.33
+# raw ADU at and above which a pixel is saturated: this camera clips at 65534,
+# one below the 16-bit maximum (measured on M15 lights)
+saturation: 65534
 rgb: false
 size:
   rows: 6422

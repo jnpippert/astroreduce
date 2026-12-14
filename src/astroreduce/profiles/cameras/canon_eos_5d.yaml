@@ -4,6 +4,7 @@ sensor: null
 pixel_size: null
 bit_depth: null
 gain: null
+saturation: null
 rgb: false
 size:
   rows: null

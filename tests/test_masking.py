@@ -225,3 +225,59 @@ def test_run_needs_a_mask_and_maskfits(window, tmp_path):
     window._on_run_clicked()
     assert "needs maskfits" in window.statusBar().currentMessage()
     assert not list(tmp_path.glob("M33_*"))  # no run directory made
+
+
+def test_saturated_pixels_get_weight_zero(run_setup, tmp_path):  # noqa: F811
+    from test_pipeline import OS_COLS
+
+    config, lights = run_setup
+    raw = fits.getdata(lights[0]).astype(float)
+    level = float((np.median(raw) + raw.max()) / 2)  # the star is 'saturated'
+    expected = int((raw[:, OS_COLS:] >= level).sum())  # inside the crop
+    assert expected > 0
+    result = pipeline.run({**config, "mask": {"enabled": True, "saturated": True, "saturation": level}})
+    for frame in result["reduced"]:
+        data, header = fits.getdata(weight_name(frame), header=True)
+        assert data.dtype == np.uint8 and int((data == 0).sum()) == expected  # cropped and rotated with it
+        assert header[hotpixel.SATURATION_KEY] == level and header[hotpixel.NSATURATED_KEY] == expected
+
+    # the level from the camera profile; off: no weight maps
+    profile = tmp_path / "camera.yaml"
+    profile.write_text(f"name: test\nfile_prefix: qhy\ngain: 1.0\nsaturation: {level}\n")
+    assert pipeline.saturation_level({"camera_profile": str(profile), "mask": {"saturated": True}}) == level
+    assert pipeline.saturation_level({"camera_profile": str(profile),
+                                      "mask": {"saturated": True, "saturation": 100}}) == 100
+    assert pipeline.saturation_level({"camera_profile": str(profile),
+                                      "mask": {"enabled": False, "saturated": True}}) is None
+    assert pipeline.saturation_level({"mask": {"saturated": False, "saturation": 100}}) is None
+    with pytest.raises(pipeline.PipelineError, match="needs a saturation level"):
+        pipeline.saturation_level({"mask": {"saturated": True}})
+    with pytest.raises(pipeline.PipelineError, match="must be > 0"):
+        pipeline.saturation_level({"mask": {"saturated": True, "saturation": -1}})
+
+
+def test_mask_tab_saturation(window):  # noqa: F811
+    tab = window.mask_tab
+    assert not tab.mask_saturated()  # tests: off (conftest)
+    assert tab.saturation_spin.value() == 65534  # the QHY600 profile, loaded at start
+    assert tab.saturation_label.text() == "from the camera profile" and tab.saturation_spin.isHidden()
+    tab.saturated_check.setChecked(True)
+    assert tab.mask_saturated() and tab.saturation() == 65534 and not tab.saturation_spin.isHidden()
+    tab.saturation_spin.setValue(60000)
+    assert tab.saturation() == 60000 and tab.saturation_label.text() == "camera profile: 65534 ADU"
+    assert tab.settings()["saturated"] is True and tab.settings()["saturation"] == 60000
+    window._on_camera_profile_changed({"saturation": None})  # a camera without a level
+    assert tab.saturation() is None and "no saturation level in the camera profile - set one" in tab.saturation_label.text()
+    tab.enabled_check.setChecked(False)
+    assert tab.saturation() is None and not tab.mask_saturated()
+
+
+def test_run_needs_a_saturation_level(window, tmp_path):  # noqa: F811
+    window.mask_tab.saturated_check.setChecked(True)
+    window.mask_tab.set_saturation_default(None)
+    window.run_panel.pipeline_location = lambda: tmp_path
+    window.selection_tab.selection = lambda: {"object": "M33", "filter": "r", "exptime": 60, "date": None,
+                                              "nights": [], "lights": ["x.fits"]}
+    window._on_run_clicked()
+    assert "Saturated Pixels needs a saturation level" in window.statusBar().currentMessage()
+    assert not list(tmp_path.glob("M33_*"))

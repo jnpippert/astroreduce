@@ -51,7 +51,9 @@ from .imagedata import (
 )
 from .tools import (
     AVAILABLE_TABS,
+    BackgroundTab,
     BiasTab,
+    CoaddTab,
     CropTab,
     DarkTab,
     FlatTab,
@@ -278,6 +280,8 @@ class MainWindow(QMainWindow):
         self.wcs_tab = next(t for t in self.tool_tabs if isinstance(t, WCSTab))
         self.quality_tab = next(t for t in self.tool_tabs if isinstance(t, QualityTab))
         self.resampling_tab = next(t for t in self.tool_tabs if isinstance(t, ResamplingTab))
+        self.background_tab = next(t for t in self.tool_tabs if isinstance(t, BackgroundTab))
+        self.coadd_tab = next(t for t in self.tool_tabs if isinstance(t, CoaddTab))
         self.profiles_tab.cameraProfileChanged.connect(self._on_camera_profile_changed)
         self.profiles_tab.load_defaults()  # CDK17 + QHY600M Pro
 
@@ -790,6 +794,7 @@ class MainWindow(QMainWindow):
         self.overscan_tab.set_region(overscan.get("rows"), overscan.get("cols"))
         crop = profile.get("crop") or {}
         self.crop_tab.set_region(crop.get("rows"), crop.get("cols"))
+        self.mask_tab.set_saturation_default(profile.get("saturation"))
 
     # --------------------------------------------------------------- run
 
@@ -820,9 +825,26 @@ class MainWindow(QMainWindow):
                     f"Hot-pixel mask {hotpixel_mask} not found - set another one or untick Hot Pixel Mask in Mask."
                 )
                 return
+        if self.mask_tab.mask_saturated() and self.mask_tab.saturation() is None:
+            self.statusBar().showMessage(
+                "Saturated Pixels needs a saturation level - set it in Mask (or as saturation in the camera profile)."
+            )
+            return
         if self.mask_tab.mask_satellites() and not self.mask_tab.maskfits:
             self.statusBar().showMessage("Mask Satellites needs maskfits (pip install maskfits) - not found.")
             return
+        if self.coadd_tab.is_active() and not self.resampling_tab.is_active():
+            self.statusBar().showMessage("Coadd stacks the resampled frames - tick Resampling too, or untick Coadd.")
+            return
+        if self.background_tab.is_active():
+            if not self.resampling_tab.is_active():
+                self.statusBar().showMessage(
+                    "Background works on the resampled frames - tick Resampling too, or untick Background."
+                )
+                return
+            if not self.mask_tab.maskfits:
+                self.statusBar().showMessage("Background needs maskfits for the source mask (pip install maskfits) - not found.")
+                return
 
         date_str = datetime.now().strftime("%Y%m%d")
         base_name = f"{_slug(object_name)}_{_slug(filter_name)}_{date_str}"
@@ -861,6 +883,8 @@ class MainWindow(QMainWindow):
             "wcs": {"enabled": self.wcs_tab.is_active(), **self.wcs_tab.settings()},
             "quality": {"enabled": self.quality_tab.is_active(), **self.quality_tab.settings()},
             "resampling": {"enabled": self.resampling_tab.is_active(), **self.resampling_tab.settings()},
+            "background": {"enabled": self.background_tab.is_active(), **self.background_tab.settings()},
+            "coadd": {"enabled": self.coadd_tab.is_active(), **self.coadd_tab.settings()},
             "pipeline_dir": str(pipeline_dir),
             # masters are shared by all runs in this location and reused when the settings match
             "master_dir": str(self.app_settings.master_dir),
@@ -871,7 +895,7 @@ class MainWindow(QMainWindow):
             yaml.safe_dump(config, f, sort_keys=False)
 
         # pipeline.sh on this directory: the basic reduction first,
-        # then SExtractor + SCAMP and SWarp, as config.yaml says
+        # then SExtractor + SCAMP, SWarp resampling, background and coadd, as config.yaml says
         command = astropype_pipeline.command(pipeline_dir, python=self._pipeline_python)
         with log_to_file(astropype_pipeline.log_path(pipeline_dir)):  # the script appends to it
             logger.info(f"astroreduce: pipeline run started -> {pipeline_dir}")

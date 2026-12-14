@@ -1,7 +1,7 @@
-"""Resampling tab: the SWarp step of the pipeline (astromatic/swarp.sh), which
-resamples the reduced frames onto one grid and stacks them into
-coadd/<work dir>.fits. Center and size are optional: empty, SWarp covers
-everything the frames cover, centred on them."""
+"""Resampling tab: the first SWarp step of the pipeline (astromatic/resample.sh),
+which resamples the reduced frames onto one grid -> resampled/*.resamp.fits,
+not stacked (the Coadd tab does that, after Background). Center and size are
+optional: empty, the grid covers everything the frames cover, centred on them."""
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QSpinBox
@@ -10,12 +10,10 @@ from .base import CollapsibleSection
 
 ENABLED_KEY = "pipeline/resampling_enabled"
 METHOD_KEY = "pipeline/resampling_method"
-COMBINE_KEY = "pipeline/combine_type"
 RESAMPLING_DEFAULT_ENABLED = True
 
-# SWarp's RESAMPLING_TYPE and COMBINE_TYPE choices (first = default)
+# SWarp's RESAMPLING_TYPE choices (first = default)
 METHODS = ["LANCZOS3", "LANCZOS2", "LANCZOS4", "BILINEAR", "NEAREST"]
-COMBINE_TYPES = ["MEDIAN", "AVERAGE", "WEIGHTED", "CLIPPED", "MIN", "MAX", "SUM"]
 
 
 class ResamplingTab(CollapsibleSection):
@@ -23,7 +21,7 @@ class ResamplingTab(CollapsibleSection):
         self._settings = QSettings()
         enabled = self._settings.value(ENABLED_KEY, RESAMPLING_DEFAULT_ENABLED, type=bool)
         super().__init__("Resampling", parent=parent, expanded=False, pipeline_enabled=enabled)
-        self.enabled_check.setToolTip("Resample and stack the frames with SWarp -> coadd/<work dir>.fits")
+        self.enabled_check.setToolTip("Resample every frame onto one grid with SWarp -> resampled/*.resamp.fits")
         self.enabled_check.toggled.connect(lambda on: self._settings.setValue(ENABLED_KEY, on))
 
         self.body_layout.addWidget(self._label("RA"))
@@ -52,11 +50,6 @@ class ResamplingTab(CollapsibleSection):
         self.method_combo.setToolTip("SWarp RESAMPLING_TYPE")
         self.body_layout.addWidget(self.method_combo)
 
-        self.body_layout.addWidget(self._label("Combine"))
-        self.combine_combo = self._combo(COMBINE_TYPES, COMBINE_KEY)
-        self.combine_combo.setToolTip("SWarp COMBINE_TYPE: how the resampled frames are stacked")
-        self.body_layout.addWidget(self.combine_combo)
-
     def _label(self, text: str) -> QLabel:
         label = QLabel(text)
         label.setObjectName("panelTitle")
@@ -84,5 +77,4 @@ class ResamplingTab(CollapsibleSection):
             "width": self.width_spin.value() or None,
             "height": self.height_spin.value() or None,
             "method": self.method_combo.currentText(),
-            "combine": self.combine_combo.currentText(),
         }

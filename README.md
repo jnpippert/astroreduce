@@ -50,7 +50,8 @@ in `astroreduce.archive` (`observed_objects`, `observed_filters`,
 **Run Pipeline** creates `<location>/<object>_<filter>_<date>_V<n>/` with the
 run's `config.yaml` and runs the one pipeline script on it,
 `src/astroreduce/pipeline.sh`: basic reduction (Python), astrometry (SExtractor
-+ SCAMP), stack (SWarp) - every setting comes from `config.yaml`. Its
++ SCAMP), resampling (SWarp), background, coadd (SWarp) - every setting comes
+from `config.yaml`. Its
 output scrolls in the log panel; the status bar shows the current step; the
 stack (or the first reduced frame) opens in the preview when it is done.
 Re-run a work directory from a terminal (the log's first lines give the exact
@@ -61,7 +62,10 @@ bash src/astroreduce/pipeline.sh <work dir> --python .venv/bin/python
 ```
 
 Options: `--nproc N`, `--no-reduction` (redo astrometry and stack on the
-existing `reduced/`), `--no-wcs`, `--no-coadd`; `--help` lists them.
+existing `reduced/`), `--no-mask`, `--no-wcs`, `--no-resample`,
+`--no-background`, `--no-coadd`; `--help` lists them. E.g.
+`--no-reduction --no-wcs --no-resample` stacks the kept `resampled/` frames
+again (after changing the combine type in `config.yaml`).
 Everything the script prints (every step, also the later external tools) is
 appended to `<work dir>.log` in the work directory (e.g.
 `m15_r_20261210_V1/m15_r_20261210_V1.log`), together with the app's
@@ -158,23 +162,53 @@ terminal:
 python -m astroreduce.refcat check --all
 ```
 
-### Resampling and stacking (SWarp)
+### Resampling, Background and Coadd (SWarp)
 
-Tick **Resampling** to stack the frames after the WCS step: SWarp
-(`astromatic/swarp.sh`, config `astromatic/swarp.conf`) resamples every frame
-SCAMP solved onto one grid and combines them into
-`coadd/<work dir>.fits` plus its weight map `coadd/<work dir>.weight.fits`.
-Frames SCAMP could not solve are left out (with the WCS step off, all frames
-are stacked with the telescope's WCS). When the run finishes, the stack opens.
+After the WCS step the frames go through three tabs, in this order:
 
-- **RA / Dec**: centre of the stack; empty = the centre of all frames.
-- **Image Size**: in pixels; `auto` = everything the frames cover.
-- **Resampling Method**: LANCZOS3 (default), LANCZOS2/4, BILINEAR, NEAREST.
-- **Combine**: MEDIAN (default), AVERAGE, WEIGHTED, CLIPPED, MIN, MAX, SUM.
+1. **Resampling**: SWarp (`astromatic/resample.sh`) puts every frame SCAMP
+   solved onto one common grid, without stacking:
+   `resampled/<frame>.resamp.fits` plus `<frame>.resamp.weight.fits`, and the
+   grid itself as `resampled/grid.head`. Frames SCAMP could not solve are left
+   out (with the WCS step off, all frames are resampled with the telescope's
+   WCS).
+   - **RA / Dec**: centre of the grid; empty = the centre of all frames.
+   - **Image Size**: in pixels; `auto` = everything the frames cover.
+   - **Resampling Method**: LANCZOS3 (default), LANCZOS2/4, BILINEAR, NEAREST.
+2. **Background**: the background of every resampled frame is fitted and
+   subtracted (`astroreduce.background`, needs maskfits):
+   - maskfits opens on the first resampled frame: mask its sources yourself
+     (draw, or maskfits' automask), **quick export** (Ctrl+S), close maskfits.
+     The mask goes to `background/source_mask.fits`; all frames share the
+     grid, so it is moved onto every other frame by its pixel offset.
+   - Then the **background window** shows one frame after the other, turned
+     by 90° when it is taller than wide so the panels use the screen: the
+     light at the top, its background model below and the residual (light -
+     model) at the bottom (light and residual in the same colormap). Pick
+     **Constant** or **Linear gradient**; the model is fitted to the medians
+     of 64 x 64 px blocks of the unmasked pixels with 3-sigma clipping.
+     **Show Mask** (M) shows or hides the source mask. **Accept** (Return)
+     loads the next frame, **Back** (Backspace) the one before. The models go
+     into `background/models.yaml` after every frame; closing the window early
+     leaves the remaining frames as they are.
+   - The models are subtracted from `resampled/*.resamp.fits` in place
+     (`BKGSUB = T` and the coefficients `BKGC0..` in the header, so a rerun
+     never subtracts twice).
 
-SWarp and SCAMP use the **Cores** setting; SExtractor runs on one thread
-(more only bring the ATLAS warning, not speed). The resampled single frames
-(`coadd/resampled/`) are kept only when *Delete tmp files* is off.
+   Without the window: `python -m astroreduce.background fit --auto --order 1
+   --models background/models.yaml resampled/*.resamp.fits`.
+3. **Coadd**: SWarp (`astromatic/coadd.sh`) stacks the resampled frames onto
+   exactly that grid (no second resampling, no background subtraction) into
+   `coadd/<work dir>.fits` plus its weight map `coadd/<work dir>.weight.fits`.
+   When the run finishes, the stack opens. Needs **Resampling** ticked too.
+   - **Combine**: MEDIAN (default), AVERAGE, WEIGHTED, CLIPPED, MIN, MAX, SUM.
+
+Both SWarp steps use `astromatic/swarp.conf`; resampling and coadd in two
+steps give the same stack as one SWarp run. SWarp and SCAMP use the **Cores**
+setting; SExtractor runs on one thread (more only bring the ATLAS warning, not
+speed). After the coadd the resampled frames are deleted unless *Delete tmp
+files* is off; without the Coadd step they always stay (they are the
+result).
 
 ### Hot Pixel menu
 
@@ -225,8 +259,17 @@ and SWarp use (tab off: no weight maps):
   `masks/`; frames without a mask keep their weight map. Without *Hot Pixel
   Mask* the weight maps start as 1 everywhere. maskfits is looked up on the
   PATH and in the usual install places (shown in the tab). The run then goes
-  on with the WCS and the stack. `pipeline.sh --no-mask` skips maskfits on a
+  on with the WCS, resampling and coadd. `pipeline.sh --no-mask` skips maskfits on a
   rerun.
+- **Saturated Pixels**: pixels of a raw light at or above the saturation
+  **Level** get weight 0 in its first weight map, so they never enter the
+  catalogues or the stack (their true value is unknown). The level defaults
+  to `saturation` (raw ADU) in the camera profile - 65534 for the QHY600M Pro,
+  which clips one below the 16-bit maximum - and can be changed in the tab
+  for a run. The weight map's header records it (`SATLEVEL`) and how many
+  pixels reached it (`NSATUR`). Stars saturated in every frame get weight 0
+  in all of them: in the stack their cores are then empty (value 0, weight
+  0) instead of clipped.
 
 ### Image preview
 

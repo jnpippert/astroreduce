@@ -52,7 +52,7 @@ _SCAMP_KEYS = (
 # keywords of a .head that do not belong into a frame's header
 _SKIP_KEYS = ("COMMENT", "HISTORY", "", "END", "EXTNAME")
 _PROGRESS = "##PROGRESS"
-# header keyword marking a frame whose WCS SCAMP solved (swarp.sh stacks only those)
+# header keyword marking a frame whose WCS SCAMP solved (only those are resampled and stacked)
 SOLVED_KEY = "WCSSCAMP"
 
 

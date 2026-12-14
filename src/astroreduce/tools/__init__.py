@@ -3,8 +3,10 @@ here as a CollapsibleSection subclass. To add a new tab, write a new module
 with such a subclass and add it to AVAILABLE_TABS below.
 """
 
+from .background_tab import BackgroundTab
 from .base import CollapsibleSection
 from .bias_tab import BiasTab
+from .coadd_tab import CoaddTab
 from .combination_tab import CombinationTab
 from .crop_tab import CropTab
 from .dark_tab import DarkTab
@@ -31,6 +33,8 @@ AVAILABLE_TABS = [
     WCSTab,
     QualityTab,
     ResamplingTab,
+    BackgroundTab,
+    CoaddTab,
 ]
 
 __all__ = [
@@ -48,6 +52,8 @@ __all__ = [
     "WCSTab",
     "QualityTab",
     "ResamplingTab",
+    "BackgroundTab",
+    "CoaddTab",
     "RunPanel",
     "AVAILABLE_TABS",
 ]

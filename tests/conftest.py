@@ -147,9 +147,13 @@ def tmp_refcat_dir(tmp_path, monkeypatch):
     from astroreduce.tools import resampling_tab
 
     monkeypatch.setattr(resampling_tab, "RESAMPLING_DEFAULT_ENABLED", False)  # no SWarp in GUI test runs
+    from astroreduce.tools import coadd_tab
+
+    monkeypatch.setattr(coadd_tab, "COADD_DEFAULT_ENABLED", False)
     from astroreduce.tools import mask_tab
 
     monkeypatch.setattr(mask_tab, "HOTPIXEL_DEFAULT", False)  # GUI test runs have no hot-pixel mask
+    monkeypatch.setattr(mask_tab, "SATURATED_DEFAULT", False)  # GUI test runs make no weight maps
     from astroreduce import refcat
 
     monkeypatch.setenv(refcat.SERVERS_ENV, "")  # wcs.sh never falls back to the real VizieR mirrors

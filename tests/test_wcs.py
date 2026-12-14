@@ -323,6 +323,7 @@ def test_servers_to_try(monkeypatch):
 def test_shell_settings(tmp_path, tmp_refcat_dir):
     off = shell_settings({"nproc": 3})
     assert "SOLVE_WCS=0" in off and "NPROC=3" in off and "COADD=0" in off and "COADD_ARGS=()" in off
+    assert "RESAMPLE=0" in off and "RESAMPLE_ARGS=()" in off and "BACKGROUND=0" in off
     assert "REF_SERVER=vizier.unistra.fr" in off  # Strasbourg by default
     on = shell_settings({"nproc": 2, "wcs": {"enabled": True, "server": "vizier.idia.ac.za"}, "object": "m 15",
                          "filter": "g", "exptime": 120})
@@ -340,67 +341,145 @@ def test_shell_settings(tmp_path, tmp_refcat_dir):
 
 # ------------------------------------------------------------------- SWarp
 
-SWARP_SH = astrometry.ASTROMATIC_DIR / "swarp.sh"
+RESAMPLE_SH = astrometry.ASTROMATIC_DIR / "resample.sh"
+COADD_SH = astrometry.ASTROMATIC_DIR / "coadd.sh"
 
 
 @pytest.fixture
 def fake_swarp(tmp_path):
-    """Fake `swarp`: logs its arguments, writes the -IMAGEOUT_NAME and
-    -WEIGHTOUT_NAME files (in its working directory, as SWarp does)."""
+    """Fake `swarp`: logs its arguments (swarp_calls.log) and the output
+    header <IMAGEOUT_NAME>.head it found (swarp_heads.log), then writes what
+    SWarp would, in its working directory: with -HEADER_ONLY Y a header
+    (80-character cards, END), with -COMBINE N <frame>.resamp(.weight).fits
+    into -RESAMPLE_DIR (copies of the frame: real FITS, weight > 0),
+    otherwise the -IMAGEOUT_NAME and -WEIGHTOUT_NAME files.
+    FAKE_SWARP_FAIL: writes nothing."""
     bindir = tmp_path / "swarpbin"
     bindir.mkdir()
     (bindir / "swarp").write_text(textwrap.dedent(f"""\
         #!/usr/bin/env bash
         echo "$PWD :: $@" >> {tmp_path}/swarp_calls.log
+        OUT=""; WOUT=""; HEADER_ONLY=N; COMBINE=Y; RDIR=.; INPUTS=()
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                -IMAGEOUT_NAME|-WEIGHTOUT_NAME) [[ -z "${{FAKE_SWARP_FAIL:-}}" ]] && echo stack > "$2" ;;
+                -IMAGEOUT_NAME) OUT="$2"; shift 2 ;;
+                -WEIGHTOUT_NAME) WOUT="$2"; shift 2 ;;
+                -HEADER_ONLY) HEADER_ONLY="$2"; shift 2 ;;
+                -COMBINE) COMBINE="$2"; shift 2 ;;
+                -RESAMPLE_DIR) RDIR="$2"; shift 2 ;;
+                -*) shift 2 ;;
+                *) INPUTS+=("$1"); shift ;;
             esac
-            shift
         done
-        printf '\\x1b[1M> Resampling...\\n------- Output File coadd.fits:\\n'
+        printf '\\x1b[1M> Resampling...\\n------- Output File %s:\\n' "$OUT"
+        [[ -n "${{FAKE_SWARP_FAIL:-}}" ]] && exit 0
+        [[ -f "${{OUT%.fits}}.head" ]] && {{ cat "${{OUT%.fits}}.head"; echo; }} >> {tmp_path}/swarp_heads.log
+        if [[ "$HEADER_ONLY" == Y ]]; then
+            printf '%-80s' "SIMPLE  =                    T" "NAXIS1  =                 4000" \\
+                "NAXIS2  =                 3000" "CRVAL1  =                322.5" END "" > "$OUT"
+        elif [[ "$COMBINE" == N ]]; then
+            for INPUT in "${{INPUTS[@]}}"; do
+                NAME="$(basename "${{INPUT%.fits}}")"
+                cp "$INPUT" "$RDIR/$NAME.resamp.fits"
+                cp "$INPUT" "$RDIR/$NAME.resamp.weight.fits"
+            done
+        else
+            echo stack > "$OUT"; echo weight > "$WOUT"
+        fi
         """))
     (bindir / "swarp").chmod(0o755)
     return bindir, tmp_path / "swarp_calls.log"
 
 
-def run_swarp(args, cwd, fake_swarp, **env):
+def run_astromatic(script, args, cwd, fake_swarp, **env):
     bindir, _ = fake_swarp
     environment = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", **env}
-    return subprocess.run(["bash", str(SWARP_SH), *args], cwd=cwd, env=environment, capture_output=True,
+    return subprocess.run(["bash", str(script), *args], cwd=cwd, env=environment, capture_output=True,
                           text=True, timeout=60)
 
 
-def test_swarp_sh_stacks(frames, fake_swarp):
+def swarp_calls(fake_swarp) -> list:
+    """(working directory, arguments) of every fake SWarp call."""
+    return [tuple(line.split(" :: ")) for line in fake_swarp[1].read_text().splitlines()]
+
+
+def test_resample_sh(frames, fake_swarp):
     work = frames[0].parent.parent
-    result = run_swarp(["--outdir", "coadd", "--name", "run_V1", "--nthreads", "6", "--resampling", "LANCZOS2",
-                        "--combine", "AVERAGE", "--center", "21:29:58,+12:10:01", "--size", "8000,6000",
-                        *[f"reduced/{f.name}" for f in frames]], work, fake_swarp)
+    (work / "resampled").mkdir()
+    (work / "resampled" / "old.resamp.fits").write_text("an earlier run")
+    result = run_astromatic(RESAMPLE_SH, ["--nthreads", "6", "--resampling", "LANCZOS2", "--center",
+                                          "21:29:58,+12:10:01", "--size", "8000,6000",
+                                          *[f"reduced/{f.name}" for f in frames]], work, fake_swarp)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (work / "coadd" / "run_V1.fits").exists() and (work / "coadd" / "run_V1.weight.fits").exists()
-    assert "stack written" in result.stdout and "\x1b" not in result.stdout and "> Resampling" not in result.stdout
-    (call,) = fake_swarp[1].read_text().splitlines()
-    cwd, args = call.split(" :: ")
-    assert Path(cwd).resolve() == (work / "coadd").resolve()
-    for frame in frames:
-        assert str(frame.resolve()) in args  # absolute, since SWarp runs inside coadd/
-    for option in ("-NTHREADS 6", "-RESAMPLING_TYPE LANCZOS2", "-COMBINE_TYPE AVERAGE", "-CENTER_TYPE MANUAL",
-                   "-CENTER 21:29:58,+12:10:01", "-IMAGE_SIZE 8000,6000", "-DELETE_TMPFILES Y", "-WRITE_XML N"):
+    assert "resampled: 2 of 2 frames" in result.stdout and "\x1b" not in result.stdout
+    assert "> Resampling" not in result.stdout
+    resampled = work / "resampled"
+    assert sorted(f.name for f in resampled.iterdir()) == sorted(
+        [f"{f.stem}.resamp.fits" for f in frames] + [f"{f.stem}.resamp.weight.fits" for f in frames] + ["grid.head"])
+    grid = (resampled / "grid.head").read_text().splitlines()  # the header as 80-character lines up to END
+    assert grid[1].startswith("NAXIS1  =") and grid[-1].strip() == "END" and all(len(line) == 80 for line in grid)
+    (grid_call, resample_call) = swarp_calls(fake_swarp)
+    for cwd, args in (grid_call, resample_call):
+        assert Path(cwd).resolve() == resampled.resolve()
+        assert all(str(frame.resolve()) in args for frame in frames)  # absolute, SWarp runs in resampled/
+        assert "-NTHREADS 6" in args and "-RESAMPLING_TYPE LANCZOS2" in args and "-WRITE_XML N" in args
+    assert "-HEADER_ONLY Y" in grid_call[1] and "-CENTER 21:29:58,+12:10:01" in grid_call[1]
+    assert "-IMAGE_SIZE 8000,6000" in grid_call[1] and "-CENTER_TYPE MANUAL" in grid_call[1]
+    assert "-COMBINE N" in resample_call[1] and "-DELETE_TMPFILES N" in resample_call[1]
+    # the resampling read the grid as the header of its (unwritten) output image
+    assert (fake_swarp[1].parent / "swarp_heads.log").read_text().strip() == (resampled / "grid.head").read_text().strip()
+
+
+def test_resample_sh_defaults_and_failure(frames, fake_swarp):
+    work = frames[0].parent.parent
+    result = run_astromatic(RESAMPLE_SH, [*map(str, frames)], work, fake_swarp)
+    assert result.returncode == 0, result.stdout + result.stderr
+    grid_args = swarp_calls(fake_swarp)[0][1]
+    assert "-CENTER_TYPE ALL" in grid_args and "-IMAGE_SIZE 0" in grid_args
+    assert "-RESAMPLING_TYPE" not in grid_args  # swarp.conf decides
+    failed = run_astromatic(RESAMPLE_SH, ["--outdir", "other", *map(str, frames)], work, fake_swarp,
+                            FAKE_SWARP_FAIL="1")
+    assert failed.returncode == 1 and "did not write the grid" in failed.stdout
+    assert not (work / "other" / "grid.head").exists()
+    assert run_astromatic(RESAMPLE_SH, [], work, fake_swarp).returncode == 1  # no frames
+
+
+def test_coadd_sh(frames, fake_swarp):
+    work = frames[0].parent.parent
+    assert run_astromatic(RESAMPLE_SH, [*map(str, frames)], work, fake_swarp).returncode == 0
+    result = run_astromatic(COADD_SH, ["--name", "run_V1", "--nthreads", "6", "--combine", "AVERAGE"], work,
+                            fake_swarp)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "stack written" in result.stdout and "\x1b" not in result.stdout
+    coadd = work / "coadd"
+    assert sorted(f.name for f in coadd.iterdir()) == ["run_V1.fits", "run_V1.weight.fits"]  # run_V1.head removed
+    cwd, args = swarp_calls(fake_swarp)[-1]
+    assert Path(cwd).resolve() == coadd.resolve()
+    resampled = sorted((work / "resampled").glob("*.resamp.fits"))
+    assert len(resampled) == 2 and all(str(f.resolve()) in args for f in resampled)
+    for option in ("-RESAMPLE N", "-SUBTRACT_BACK N", "-FSCALASTRO_TYPE NONE", "-COMBINE_TYPE AVERAGE",
+                   "-NTHREADS 6", "-IMAGEOUT_NAME run_V1.fits", "-WEIGHT_TYPE MAP_WEIGHT"):
         assert option in args
-    assert not (work / "coadd" / "resampled").exists()  # removed with the temporary files
+    weights = ",".join(str(f.resolve()).replace(".resamp.fits", ".resamp.weight.fits") for f in resampled)
+    assert f"-WEIGHT_IMAGE {weights}" in args
+    heads = (fake_swarp[1].parent / "swarp_heads.log").read_text()
+    assert heads.count("NAXIS1") == 2  # the resampling and the coadd both used the grid
+    assert "-HEADER_ONLY" not in args and "-CENTER" not in args  # the grid decides
 
 
-def test_swarp_sh_defaults_and_failure(frames, fake_swarp):
+def test_coadd_sh_needs_the_resampling(frames, fake_swarp):
     work = frames[0].parent.parent
-    result = run_swarp(["--keep-resampled", *map(str, frames)], work, fake_swarp)
-    assert result.returncode == 0, result.stdout + result.stderr
-    args = fake_swarp[1].read_text().splitlines()[0]
-    assert "-CENTER_TYPE ALL" in args and "-IMAGE_SIZE 0" in args and "-DELETE_TMPFILES N" in args
-    assert "-RESAMPLING_TYPE" not in args  # swarp.conf decides
-    assert (work / "coadd" / "coadd.fits").exists() and (work / "coadd" / "resampled").is_dir()
-    failed = run_swarp(["--outdir", "other", *map(str, frames)], work, fake_swarp, FAKE_SWARP_FAIL="1")
-    assert failed.returncode == 1 and "SWarp did not write" in failed.stdout
-    assert run_swarp([], work, fake_swarp).returncode == 1  # no frames
+    result = run_astromatic(COADD_SH, [], work, fake_swarp)
+    assert result.returncode == 1 and "run the resampling first" in result.stdout
+    (work / "resampled").mkdir()
+    (work / "resampled" / "a.resamp.fits").write_text("x")
+    result = run_astromatic(COADD_SH, [], work, fake_swarp)
+    assert result.returncode == 1 and "no grid" in result.stdout
+    (work / "resampled" / "grid.head").write_text("END\n")
+    result = run_astromatic(COADD_SH, ["--outdir", "other"], work, fake_swarp, FAKE_SWARP_FAIL="1")
+    assert result.returncode == 1 and "SWarp did not write" in result.stdout
+    assert not (work / "other" / "coadd.head").exists()
+    assert "-WEIGHT_TYPE NONE" in swarp_calls(fake_swarp)[-1][1]  # a.resamp.weight.fits missing
 
 
 def test_list_solved(frames, tmp_path):
@@ -415,34 +494,99 @@ def test_list_solved(frames, tmp_path):
     assert result.stdout.split() == [str(frames[0])]
 
 
-def test_script_runs_wcs_and_swarp_steps(frames, tmp_path, fake_tools, fake_swarp, tmp_refcat_dir, vizier):
-    """pipeline.sh after the reduction (--no-reduction): WCS on both frames,
-    SCAMP solves only the first, SWarp stacks that one."""
-    work = frames[0].parent.parent
-    config = {"nproc": 3, "delete_tmp": False,
-              "wcs": {"enabled": True, "server": vizier["host"]},
-              "resampling": {"enabled": True, "ra": "21:29:58", "dec": "+12:10:01", "width": 5000,
-                             "method": "lanczos3", "combine": "MEDIAN"}}
-    settings = shell_settings(config)
-    assert "COADD=1" in settings and "KEEP_RESAMPLED=1" in settings
-    assert "COADD_ARGS=(--center 21:29:58,+12:10:01 --size 5000,5000 --resampling LANCZOS3 --combine MEDIAN)" in settings
-    (work / "config.yaml").write_text(yaml.safe_dump(config))
-    # SCAMP solves only the first frame: the fake writes .head files for the .ldac it gets; drop one
+def _solve_only_first(fake_tools):
+    """SCAMP solves only the first frame: the fake writes .head files for the .ldac it gets; drop one."""
     bindir, _, head = fake_tools
     scamp = bindir / "scamp"
     scamp.write_text(scamp.read_text().replace(
         '*.ldac) printf \'%s\' "$HEAD" > "${1%.ldac}.head" ;;',
         '*_001.ldac) printf \'%s\' "$HEAD" > "${1%.ldac}.head" ;;'))
+
+
+def run_pipeline_sh(work, tmp_path, fake_tools, fake_swarp, *options):
+    bindir, _, head = fake_tools
     env = {**os.environ, "PATH": f"{fake_swarp[0]}:{bindir}:{os.environ['PATH']}", "HEAD": head}
-    result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,
-                            capture_output=True, text=True, timeout=120)
+    return subprocess.run([*command(work, python=sys.executable), "--no-reduction", *options], cwd=tmp_path,
+                          env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_script_runs_wcs_resampling_background_and_coadd(frames, tmp_path, fake_tools, fake_swarp, tmp_refcat_dir,
+                                                         vizier):
+    """pipeline.sh after the reduction (--no-reduction): WCS on both frames,
+    SCAMP solves only the first, SWarp resamples that one, the coadd stacks
+    the resampled frame (the background step: test_background)."""
+    work = frames[0].parent.parent
+    config = {"nproc": 3, "delete_tmp": False,
+              "wcs": {"enabled": True, "server": vizier["host"]},
+              "resampling": {"enabled": True, "ra": "21:29:58", "dec": "+12:10:01", "width": 5000,
+                             "method": "lanczos3"},
+              "background": {"enabled": False},
+              "coadd": {"enabled": True, "combine": "median"}}
+    settings = shell_settings(config)
+    assert "RESAMPLE=1" in settings and "BACKGROUND=0" in settings and "COADD=1" in settings
+    assert "KEEP_RESAMPLED=1" in settings
+    assert "RESAMPLE_ARGS=(--center 21:29:58,+12:10:01 --size 5000,5000 --resampling LANCZOS3)" in settings
+    assert "COADD_ARGS=(--combine MEDIAN)" in settings
+    (work / "config.yaml").write_text(yaml.safe_dump(config))
+    _solve_only_first(fake_tools)
+    result = run_pipeline_sh(work, tmp_path, fake_tools, fake_swarp)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "stacking the 1 of 2 frames SCAMP solved" in result.stdout and "pipeline finished" in result.stdout
-    (call,) = fake_swarp[1].read_text().splitlines()
-    assert frames[0].name in call and frames[1].name not in call
-    assert "-NTHREADS 3" in call and "-DELETE_TMPFILES N" in call and "-IMAGE_SIZE 5000,5000" in call
+    out = result.stdout
+    assert "resampling the 1 of 2 frames SCAMP solved" in out and "pipeline finished" in out
+    assert out.index("Resampling") < out.index("Coadd") and "Background ###" not in out
+    grid_call, resample_call, coadd_call = swarp_calls(fake_swarp)
+    assert frames[0].name in resample_call[1] and frames[1].name not in resample_call[1]
+    assert "-NTHREADS 3" in resample_call[1] and "-IMAGE_SIZE 5000,5000" in grid_call[1]
+    assert "-COMBINE_TYPE MEDIAN" in coadd_call[1] and "-NTHREADS 3" in coadd_call[1]
+    assert f"{frames[0].stem}.resamp.fits" in coadd_call[1]
     assert (work / "coadd" / f"{work.name}.fits").exists()
+    assert (work / "resampled" / f"{frames[0].stem}.resamp.fits").exists()  # kept: Delete tmp files off
     assert (work / f"{work.name}.log").read_text().count("stack written") == 1
+
+    # the existing resampled frames stacked again, another way
+    config["coadd"]["combine"] = "average"
+    (work / "config.yaml").write_text(yaml.safe_dump(config))
+    result = run_pipeline_sh(work, tmp_path, fake_tools, fake_swarp, "--no-wcs", "--no-resample", "--no-background")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Resampling" not in result.stdout and "Background ###" not in result.stdout
+    calls = swarp_calls(fake_swarp)
+    assert len(calls) == 4 and "-COMBINE_TYPE AVERAGE" in calls[-1][1]
+
+
+def test_script_deletes_resampled_frames_after_the_coadd(frames, tmp_path, fake_tools, fake_swarp, tmp_refcat_dir,
+                                                         vizier):
+    work = frames[0].parent.parent
+    config = {"nproc": 1, "wcs": False, "resampling": True, "coadd": True}  # delete_tmp: on by default
+    (work / "config.yaml").write_text(yaml.safe_dump(config))
+    result = run_pipeline_sh(work, tmp_path, fake_tools, fake_swarp)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "WCS step off: resampling with the telescope's WCS" in result.stdout
+    assert "resampled frames deleted" in result.stdout and not (work / "resampled").exists()
+    assert (work / "coadd" / f"{work.name}.fits").exists()
+    assert len(swarp_calls(fake_swarp)) == 3
+
+    # resampling only: the resampled frames are the result, so they stay
+    (work / "config.yaml").write_text(yaml.safe_dump({**config, "coadd": False}))
+    result = run_pipeline_sh(work, tmp_path, fake_tools, fake_swarp)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(list((work / "resampled").glob("*.resamp.fits"))) == 2 and "Coadd" not in result.stdout
+
+    # coadd without resampled frames: the run fails
+    (work / "config.yaml").write_text(yaml.safe_dump({**config, "resampling": False}))
+    import shutil
+
+    shutil.rmtree(work / "resampled")
+    result = run_pipeline_sh(work, tmp_path, fake_tools, fake_swarp)
+    assert result.returncode != 0 and "run the resampling first" in result.stdout
+
+
+def test_configs_from_before_the_split_still_stack():
+    """Before 0.2 the Resampling tab also stacked, with its combine type."""
+    old = shell_settings({"resampling": {"enabled": True, "method": "LANCZOS3", "combine": "CLIPPED"}})
+    assert "RESAMPLE=1" in old and "COADD=1" in old and "BACKGROUND=0" in old
+    assert "RESAMPLE_ARGS=(--resampling LANCZOS3)" in old and "COADD_ARGS=(--combine CLIPPED)" in old
+    assert "COADD=0" in shell_settings({"resampling": {"enabled": False, "combine": "CLIPPED"}})
+    assert "COADD=0" in shell_settings({"resampling": True, "coadd": False})
 
 
 # --------------------------------------------------- hot-pixel weight maps
@@ -467,34 +611,35 @@ def test_wcs_sh_uses_weight_maps(frames, tmp_path, fake_tools, tmp_refcat_dir, v
     assert f"weights: {weight.name}" in result.stdout
 
 
-def test_swarp_sh_uses_weight_maps_of_all_frames(frames, fake_swarp):
+def test_resample_sh_uses_weight_maps_of_all_frames(frames, fake_swarp):
     work = frames[0].parent.parent
     weights = [_weight_map(frames[0])]
-    result = run_swarp([*map(str, frames)], work, fake_swarp)
+    result = run_astromatic(RESAMPLE_SH, [*map(str, frames)], work, fake_swarp)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "-WEIGHT_TYPE NONE" in fake_swarp[1].read_text().splitlines()[0]  # not every frame has one
+    assert all("-WEIGHT_TYPE NONE" in args for _, args in swarp_calls(fake_swarp))  # not every frame has one
     assert "only 1 of 2 frames have a weight map" in result.stdout
 
     weights.append(_weight_map(frames[1]))
-    result = run_swarp([*map(str, frames), *map(str, weights)], work, fake_swarp)
+    result = run_astromatic(RESAMPLE_SH, [*map(str, frames), *map(str, weights)], work, fake_swarp)
     assert result.returncode == 0, result.stdout + result.stderr
-    call = fake_swarp[1].read_text().splitlines()[1]
+    _, resample_call = swarp_calls(fake_swarp)[-1]
     expected = ",".join(str(w.resolve()) for w in weights)
-    assert f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {expected}" in call
-    assert call.count(".weight.fits") == 3  # the two maps and the stack's own WEIGHTOUT_NAME
+    assert f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {expected}" in resample_call
+    assert resample_call.count(".weight.fits") == 3  # the two maps and the (unwritten) grid's WEIGHTOUT_NAME
 
 
 def test_script_leaves_weight_maps_out_of_the_frames(frames, tmp_path, fake_tools, fake_swarp, tmp_refcat_dir, vizier):
     work = frames[0].parent.parent
     for frame in frames:
         _weight_map(frame)
-    config = {"nproc": 1, "wcs": {"enabled": True, "server": vizier["host"]}, "resampling": {"enabled": True}}
+    config = {"nproc": 1, "wcs": {"enabled": True, "server": vizier["host"]}, "resampling": {"enabled": True},
+              "coadd": {"enabled": True}}
     (work / "config.yaml").write_text(yaml.safe_dump(config))
     bindir, _, head = fake_tools
     env = {**os.environ, "PATH": f"{fake_swarp[0]}:{bindir}:{os.environ['PATH']}", "HEAD": head}
     result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "stacking the 2 of 2 frames SCAMP solved" in result.stdout
+    assert "resampling the 2 of 2 frames SCAMP solved" in result.stdout
     assert len((tmp_path / "sex_calls.log").read_text().splitlines()) == 2
     assert "-WEIGHT_TYPE MAP_WEIGHT" in fake_swarp[1].read_text()
