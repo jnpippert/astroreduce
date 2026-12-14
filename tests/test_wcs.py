@@ -393,8 +393,10 @@ def fake_swarp(tmp_path):
                 cp "$INPUT" "$RDIR/$NAME.resamp.fits"
                 cp "$INPUT" "$RDIR/$NAME.resamp.weight.fits"
             done
-        else
-            echo stack > "$OUT"; echo weight > "$WOUT"
+        else  # the "stack": the first frame and its weight map (real FITS, on the grid)
+            cp "${{INPUTS[0]}}" "$OUT"
+            WIN="${{INPUTS[0]%.fits}}.weight.fits"
+            if [[ -f "$WIN" ]]; then cp "$WIN" "$WOUT"; else cp "${{INPUTS[0]}}" "$WOUT"; fi
         fi
         """))
     (bindir / "swarp").chmod(0o755)

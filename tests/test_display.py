@@ -98,6 +98,19 @@ def test_colormap_luts():
     assert ISOPY_NAME not in COLORMAP_LUTS
 
 
+def test_coolwarm_is_the_background_windows_colormap():
+    """The preview's Coolwarm: the same table as matplotlib's coolwarm (the background window's)."""
+    import matplotlib
+
+    assert COLORMAP_NAMES[:4] == ["Grayscale", "Viridis", "Inferno", "Coolwarm"]
+    expected = (matplotlib.colormaps["coolwarm"](np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
+    # its anchors rounded to 5 decimals: at most one level off
+    assert np.abs(COLORMAP_LUTS["Coolwarm"].astype(int) - expected).max() <= 1
+    lut = COLORMAP_LUTS["Coolwarm"]
+    assert lut[0, 2] > lut[0, 0] and lut[-1, 0] > lut[-1, 2]  # blue low, red high
+    assert abs(int(lut[128, 0]) - int(lut[128, 2])) < 10  # grey in the middle
+
+
 def test_active_lut_inverts_and_falls_back():
     gray = COLORMAP_LUTS["Grayscale"]
     inverted = active_lut("Grayscale", inverted=True)

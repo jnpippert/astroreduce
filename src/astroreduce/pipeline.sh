@@ -23,9 +23,9 @@
 #                            the solution goes into the headers of reduced/*.fits
 #   3) resampling            SWarp (astromatic/resample.sh)   -> resampled/*.resamp.fits
 #                            every frame on one grid (resampled/grid.head)
-#   4) background            relative mode: the median of the resampled frames
-#                            -> background/reference.fits (kept: another night
-#                            can use it), or a reference file of another night
+#   4) background            relative mode: the median stack (SWarp) of the
+#                            resampled frames -> background/reference.fits
+#                            (kept: another night can use it), or a reference file of another night
 #                            (linked as background/external_reference.fits;
 #                            the source_mask.fits next to it is reused, no
 #                            maskfits); maskfits on it (mask the sources for
@@ -223,10 +223,12 @@ main() {
                 REFERENCE_ARG=(--reference background/external_reference.fits)
                 MASK_ON=background/external_reference.fits
             elif [[ "${BACKGROUND_MODE:-frame}" == relative ]]; then
-                echo "##PROGRESS 0 3 background: median of the ${#RESAMPLED[@]} resampled frames"
-                echo "~~~~~~~~~~ relative to a reference: every frame is fitted against the median of all"
-                if ! "$PYTHON" -m astroreduce.background reference --out background/reference.fits "${RESAMPLED[@]}"; then
-                    echo "ERROR pipeline.sh: the background reference failed"
+                echo "##PROGRESS 0 3 background: median stack of the ${#RESAMPLED[@]} resampled frames"
+                echo "~~~~~~~~~~ relative to a reference: every frame is fitted against the median stack of all"
+                if ! bash "$ASTROMATIC/coadd.sh" --configs "$ASTROMATIC" --resampled resampled --outdir background \
+                        --name reference --combine MEDIAN --nthreads "$NPROC" --title "Background reference" \
+                        "${RESAMPLED[@]}"; then
+                    echo "ERROR pipeline.sh: the background reference (SWarp median) failed"
                     exit 1
                 fi
                 REFERENCE_ARG=(--reference background/reference.fits)

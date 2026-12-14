@@ -184,11 +184,10 @@ After the WCS step the frames go through three tabs, in this order:
 
    **Relative to a reference** (default), also for a target that fills the
    frame, where no frame has empty sky to fit:
-   - The **reference** is the median of all resampled frames
-     (`background/reference.fits`). Each frame is matched to the median by
-     its scale and offset, and the median is taken again (twice), since a
-     plain median of frames with different skies and transparency mixes them
-     unevenly. The reference is kept after the run, also with Delete tmp files.
+   - The **reference** is the median stack of all resampled frames, by SWarp
+     onto the grid (`astromatic/coadd.sh --combine MEDIAN`):
+     `background/reference.fits` and its weight map. It is kept after the
+     run, also with Delete tmp files.
    - Or **Reference**: a file, e.g. another night's
      `background/reference.fits`. All nights fitted against one reference
      match each other. It must be on the same grid (same RA / Dec, Image Size
@@ -205,7 +204,10 @@ After the WCS step the frames go through three tabs, in this order:
      64 x 64 px block medians of all covered pixels
      (no source mask). The target is in the frame and in the reference
      alike, so it cancels, and its range of brightness pins down the scale
-     (transparency). The panels show the light, the background that will be
+     (transparency). The fit starts from a robust (least absolute
+     deviations) fit, so blocks that differ from the reference (a satellite
+     trail on the target) cannot tilt or rescale it before the clipping.
+     The panels show the light, the background that will be
      subtracted (offset + scale x reference background) and the residual of
      the fit (light - scale x reference - offset), which is noise wherever the
      fit holds, on the target too. **Show Clipped Blocks** (M) masks the
@@ -338,10 +340,12 @@ and SWarp use (tab off: no weight maps):
   row above the image change only the display; they stay on while you browse
   to the next frame, and the pixel read-out keeps showing original pixel
   coordinates.
-- **Color** menu: Grayscale, Viridis, Inferno, Midas Rainbow (banded, shows
+- **Color** menu: Grayscale, Viridis, Inferno, Coolwarm (the diverging
+  blue-grey-red map of the background window, e.g. for residuals and
+  background-subtracted frames), Midas Rainbow (banded, shows
   isophotes) and IsoPy (22–27 mag/arcsec² from the header's ZP and pixel
   scale, with an optional BG keyword), plus **Invert Colormap** (`I`). Leaving
-  IsoPy restores your previous cuts. These are ported from maskfits.
+  IsoPy restores your previous cuts. All but Coolwarm are ported from maskfits.
 
 ### Database menu
 

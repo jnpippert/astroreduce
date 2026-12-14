@@ -7,10 +7,12 @@
 #   -> <outdir>/<name>.weight.fits  its weight map
 #
 # Usage: coadd.sh [--configs DIR] [--resampled DIR] [--outdir DIR] [--name NAME]
-#                 [--nthreads N] [--combine TYPE] [file1.resamp.fits ...]
+#                 [--nthreads N] [--combine TYPE] [--title TEXT] [file1.resamp.fits ...]
 #   --resampled   the resampled frames and their grid.head (default: resampled)
 #                 without files given, all *.resamp.fits in it are stacked
 #   --combine     MEDIAN, AVERAGE, WEIGHTED, CLIPPED, ... (default: swarp.conf)
+#   --title       the section title printed (default: Coadd), e.g. for the
+#                 background step's median reference
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,13 +22,14 @@ OUTDIR="coadd"
 NAME="coadd"
 NTHREADS=0
 COMBINE=""
+TITLE="Coadd"
 FILES=()
 
 # SWarp may live outside a GUI app's PATH
 export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
 
 help() {
-    sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -39,6 +42,7 @@ while [[ $# -gt 0 ]]; do
         --name) NAME="$2"; shift 2 ;;
         --nthreads|--NTHREADS) NTHREADS="$2"; shift 2 ;;
         --combine) COMBINE="$2"; shift 2 ;;
+        --title) TITLE="$2"; shift 2 ;;
         *.weight.fits) shift ;;  # weight maps are found next to their frames
         *.fits) FILES+=("$1"); shift ;;
         *) echo "coadd.sh: ignoring argument $1"; shift ;;
@@ -83,8 +87,8 @@ else
     OPTIONS+=(-WEIGHT_TYPE NONE)
 fi
 
-printf "\n########## Coadd ##########\n\n"
-echo "##PROGRESS 1 1 SWarp coadd: ${#INPUTS[@]} frames"
+printf "\n########## %s ##########\n\n" "$TITLE"
+echo "##PROGRESS 1 1 SWarp $(echo "$TITLE" | tr '[:upper:]' '[:lower:]'): ${#INPUTS[@]} frames"
 echo "~~~~~~~~~~ SWarp: ${#INPUTS[@]} resampled frames -> $OUTDIR/$NAME.fits, using ${NTHREADS} thread(s) (0 = all)"
 # <name>.head: the output header SWarp reads for <name>.fits, i.e. the grid of the resampling
 cp "$GRID" "$OUTDIR/$NAME.head"

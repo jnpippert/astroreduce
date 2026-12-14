@@ -239,7 +239,7 @@ def left_over(frame_sky, model, reference_background) -> np.ndarray:
 
 def test_reference_is_the_median_over_covering_frames(tmp_path):
     frames = relative_frames(tmp_path, noise=0)
-    reference = bg.build_reference(frames, tmp_path / "background" / "reference.fits", rows=50, iterations=0)
+    reference = bg.build_reference(frames, tmp_path / "background" / "reference.fits", rows=50)
     data, header = fits.getdata(reference, header=True)
     expected = np.median([fits.getdata(f) for f in frames], axis=0)
     np.testing.assert_allclose(data[:, 20:], expected[:, 20:], atol=1e-3)
@@ -253,19 +253,23 @@ def test_reference_is_the_median_over_covering_frames(tmp_path):
         bg.build_reference([frames[0], cut], tmp_path / "r.fits")
 
 
-def test_matched_reference_is_a_linear_mix_of_the_frames(tmp_path):
-    """A plain median of frames with different skies and scales is no scale x
-    target + plane; matched to it twice, the reference is (nearly)."""
-    frames = relative_frames(tmp_path, noise=0)
-    for iterations, worst in [(0, 3.0), (2, 0.3)]:
-        reference = fits.getdata(bg.build_reference(frames, tmp_path / f"r{iterations}.fits", iterations=iterations))
-        # the best scale x galaxy + linear plane through the reference: the scatter about it
-        y, x = np.indices(RS)
-        ok = np.isfinite(reference)
-        design = np.column_stack([galaxy()[ok], np.ones(ok.sum()), x[ok], y[ok]])
-        coefficients, *_ = np.linalg.lstsq(design, reference[ok], rcond=None)
-        scatter = np.abs(reference[ok] - design @ coefficients).max()
-        assert (scatter > worst) if iterations == 0 else (scatter < worst), (iterations, scatter)
+def test_reference_from_a_swarp_stack_is_nan_where_uncovered(tmp_path):
+    """A SWarp median stack has 0 where no frame covers the grid, weight 0 in
+    its weight map: no data, also through a link to another night's file."""
+    data = galaxy() + 50
+    data[:, :30] = 0
+    weight = np.ones(RS, dtype=np.float32)
+    weight[:, :30] = 0
+    night = tmp_path / "night1"
+    night.mkdir()
+    fits.writeto(night / "reference.fits", data, grid_header(shape=RS))
+    fits.writeto(night / "reference.weight.fits", weight, grid_header(shape=RS))
+    (tmp_path / "external_reference.fits").symlink_to(night / "reference.fits")
+    for path in (night / "reference.fits", tmp_path / "external_reference.fits"):
+        ref, keep, _ = bg.load_reference(path)
+        assert np.isnan(ref[:, :30]).all() and not keep[:, :30].any() and keep[:, 30:].all()
+    (night / "reference.weight.fits").unlink()  # a reference without weight map: as it is
+    assert np.isfinite(bg.load_reference(night / "reference.fits")[0]).all()
 
 
 @pytest.mark.parametrize("order", [0, 1])
@@ -582,7 +586,10 @@ def test_pipeline_runs_the_background_step(frames, tmp_path, fake_swarp, fake_ma
     result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "background reference: median of 2 frames" in result.stdout
+    assert "########## Background reference ##########" in result.stdout  # SWarp median stack
+    assert any("-COMBINE_TYPE MEDIAN" in args and "-IMAGEOUT_NAME reference.fits" in args
+               for _, args in swarp_calls(fake_swarp))
+    assert (work / "background" / "reference.weight.fits").exists()
     (call,) = (tmp_path / "maskfits_calls.log").read_text().splitlines()
     cwd, args = call.split(" :: ")
     assert Path(cwd).resolve() == (work / "background").resolve() and args == "reference.fits"

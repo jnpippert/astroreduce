@@ -27,13 +27,12 @@ The Background step of the pipeline (between Resampling and Coadd), on
 **Relative to a reference** (``relative``), also for a target that fills the
 frame: the frames are matched to each other, not to empty sky.
 
-1. **reference**: the pixel-by-pixel median of all resampled frames
-   (``background/reference.fits``, ``reference`` command), each frame
-   matched to the median (scale and offset as in step 3) and the median
-   taken again, ``REFERENCE_ITERATIONS`` times: a plain median of frames with
-   different skies and transparency picks different frames in different
-   places. Or a reference file of another night on the same grid (its
-   ``background/reference.fits``), so that the nights match each other.
+1. **reference**: the median stack of all resampled frames
+   (``background/reference.fits`` and its weight map; pipeline.sh stacks it
+   with SWarp, ``coadd.sh --combine MEDIAN``; the ``reference`` command does
+   the same median in Python). Or a reference file of another night on the
+   same grid (its ``background/reference.fits``), so that the nights match
+   each other.
 2. **source mask** as above, but drawn on the reference: it only serves the
    reference's own background (step 4).
 3. **fit**: every frame's block medians against the reference's, over the
@@ -105,7 +104,6 @@ DEFAULT_ORDER = 0
 MODES = {"relative": "Relative to a reference", "frame": "Per frame"}
 DEFAULT_MODE = "relative"
 REFERENCE_ROWS = 256  # rows of all frames read at once for the median reference
-REFERENCE_ITERATIONS = 2  # frames matched to the median and the median taken again
 GRID_KEYS = ("NAXIS1", "NAXIS2", "CRPIX1", "CRPIX2", "CRVAL1", "CRVAL2", "CD1_1", "CD1_2", "CD2_1", "CD2_2")
 AUTO_ENV = "ASTROREDUCE_BACKGROUND_AUTO"  # 1: fit accepts every frame without the window
 SUBTRACTED_KEY = "BKGSUB"  # header key: the background model is subtracted
@@ -321,12 +319,37 @@ def block_medians(data: np.ndarray, keep: np.ndarray, block: int = BLOCK, refere
     return Blocks(data.shape, centres(xx[good]), centres(yy[good]), values[good], reference=paired, size=block)
 
 
+def _l1_fit(design: np.ndarray, values: np.ndarray, iterations: int = 30) -> np.ndarray:
+    """Least absolute deviations (iteratively reweighted least squares): a
+    start that outlying blocks (satellite trails, ...) hardly move, unlike a
+    least-squares fit, which they can tilt or rescale so far that clipping
+    no longer tells them apart."""
+    coefficients, *_ = np.linalg.lstsq(design, values, rcond=None)
+    scale = max(float(np.median(np.abs(values - np.median(values)))), 1e-12)
+    for _ in range(iterations):
+        weights = 1.0 / np.sqrt(np.maximum(np.abs(values - design @ coefficients), 1e-6 * scale))
+        new, *_ = np.linalg.lstsq(design * weights[:, None], values * weights, rcond=None)
+        if np.allclose(new, coefficients, rtol=1e-9, atol=1e-9 * scale):
+            return new
+        coefficients = new
+    return coefficients
+
+
 def _clipped_lstsq(design: np.ndarray, values: np.ndarray, kappa: float, iterations: int):
     """Least squares with iterative kappa-sigma clipping about the median
-    residual (sigma from the MAD): coefficients, blocks used, scatter."""
+    residual (sigma from the MAD), the first clipping from a robust (L1)
+    fit: coefficients, blocks used, scatter."""
     used = np.ones(len(values), dtype=bool)
     coefficients = np.zeros(design.shape[1])
     rms = float("nan")
+    if len(values) > design.shape[1]:
+        residual = values - design @ _l1_fit(design, values)
+        centre = float(np.median(residual))
+        spread = 1.4826 * float(np.median(np.abs(residual - centre)))
+        if spread > 0:
+            start = np.abs(residual - centre) <= kappa * spread
+            if start.sum() >= design.shape[1]:
+                used = start
     for _ in range(iterations):
         coefficients, *_ = np.linalg.lstsq(design[used], values[used], rcond=None)
         residual = values - design @ coefficients
@@ -423,24 +446,14 @@ def check_grid(reference_header, frame_header, name: str = "the reference"):
                              "centre, size and pixel scale")
 
 
-def _normalizing_model(blocks: Blocks) -> BackgroundModel | None:
-    for order in (1, 0):
-        try:
-            return fit_relative(blocks, order)
-        except ValueError:
-            continue
-    return None
-
-
-def build_reference(frames: list, out, rows: int = REFERENCE_ROWS, iterations: int = REFERENCE_ITERATIONS) -> Path:
+def build_reference(frames: list, out, rows: int = REFERENCE_ROWS) -> Path:
     """
     The median of the resampled `frames`, pixel by pixel over the frames
-    that cover the pixel (weight > 0); NaN where none does. Then
-    `iterations` times: every frame matched to that median ((frame -
-    offset) / scale, a linear-gradient relative fit) and the median taken
-    again. Read a band of `rows` rows at a time, so a few frames' worth of
-    memory is enough. All frames must cover the same grid
-    (astroreduce.resampling).
+    that cover the pixel (weight > 0); NaN where none does. Read a band of
+    `rows` rows at a time, so a few frames' worth of memory is enough. All
+    frames must cover the same grid (astroreduce.resampling). The pipeline
+    stacks the reference with SWarp instead (coadd.sh --combine MEDIAN): the
+    same median, faster; this one needs no SWarp.
     """
     frames, out = [Path(f) for f in frames], Path(out)
     headers = [fits.getheader(f) for f in frames]
@@ -449,30 +462,20 @@ def build_reference(frames: list, out, rows: int = REFERENCE_ROWS, iterations: i
         if (int(header["NAXIS2"]), int(header["NAXIS1"])) != shape:
             raise ValueError(f"{frame.name} is not the size of {frames[0].name}: not on the full grid "
                              "(resampled before astroreduce 0.2.1?) - run the resampling again")
-    models: list = [None] * len(frames)
-    done = 0
-    for done in range(iterations + 1):
-        reference = _median(frames, shape, rows, models)
-        if done == iterations or len(frames) < 2:
-            break
-        models = [_normalizing_model(relative_blocks(f, reference)[2]) for f in frames]
-        if all(m is None for m in models):
-            break
+    reference = _median(frames, shape, rows)
     header = headers[0].copy()
     for key in (SUBTRACTED_KEY, "BKGORDER", "BKGRMS", "BKGMODE", "BKGSCALE", "BKGGRAD", "BKGANGLE", "BZERO", "BSCALE"):
         header.remove(key, ignore_missing=True, remove_all=True)
     header["NCOMBINE"] = (len(frames), "resampled frames in the median")
-    header["HISTORY"] = (f"astroreduce background reference: median of {len(frames)} resampled frames, "
-                         f"matched to it {done} times")
+    header["HISTORY"] = f"astroreduce background reference: median of {len(frames)} resampled frames"
     out.parent.mkdir(parents=True, exist_ok=True)
     fits.writeto(out, reference, header, overwrite=True)
-    logger.info(f"background reference: median of {len(frames)} frames ({done} times matched) -> {out}")
+    logger.info(f"background reference: median of {len(frames)} frames -> {out}")
     return out
 
 
-def _median(frames: list, shape: tuple, rows: int, models: list) -> np.ndarray:
-    """The pixel-by-pixel median of the covered frames, each as (frame -
-    offset) / scale of its relative model (as it is without one)."""
+def _median(frames: list, shape: tuple, rows: int) -> np.ndarray:
+    """The pixel-by-pixel median of the covered frames."""
     reference = np.full(shape, np.nan, dtype=np.float32)
     images = [fits.open(f, memmap=True) for f in frames]
     weights = [fits.open(weight_name(f), memmap=True) if weight_name(f).exists() else None for f in frames]
@@ -482,11 +485,6 @@ def _median(frames: list, shape: tuple, rows: int, models: list) -> np.ndarray:
             band = np.empty((len(frames), stop - start, shape[1]), dtype=np.float32)
             for k, (image, weight) in enumerate(zip(images, weights)):
                 band[k] = image[0].data[start:stop]
-                model = models[k]
-                if model is not None:
-                    band[k] -= evaluate(model, shape, rows=(start, stop))
-                    if model.ref_scale and model.ref_scale > 0:
-                        band[k] /= np.float32(model.ref_scale)
                 if weight is not None:
                     band[k][weight[0].data[start:stop] <= 0] = np.nan
             with warnings.catch_warnings():
@@ -499,10 +497,14 @@ def _median(frames: list, shape: tuple, rows: int, models: list) -> np.ndarray:
 
 
 def load_reference(path, source_mask=None) -> tuple[np.ndarray, np.ndarray, fits.Header]:
-    """The reference, the pixels for its own background (finite, source mask
-    1) and its header."""
+    """The reference (NaN where no frame covers it: weight 0 in the weight
+    map of a SWarp stack, next to the file a link points to), the pixels for
+    its own background (covered, source mask 1) and its header."""
     data, header = fits.getdata(path, header=True)
-    data = np.asarray(data, dtype=np.float32)
+    data = np.array(data, dtype=np.float32)
+    weight = weight_name(Path(path).resolve())
+    if weight.exists():
+        data[~(fits.getdata(weight) > 0)] = np.nan
     keep = np.isfinite(data)
     if source_mask is not None:
         mask, mask_header = fits.getdata(source_mask, header=True)

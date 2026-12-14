@@ -1,6 +1,8 @@
 """Display colormaps, ported from maskfits: 256-entry RGB lookup tables.
 
-Grayscale / Viridis / Inferno are smooth ramps, Midas Rainbow is a stepped
+Grayscale / Viridis / Inferno are smooth ramps, Coolwarm is the diverging
+blue-grey-red map of the background window (astroreduce.background_window),
+for residuals and backgrounds around a level; Midas Rainbow is a stepped
 (banded) table that makes isophotes stand out, and IsoPy is the pysophotes
 surface-brightness colormap whose stop positions depend on each image's
 zero point and pixel scale (see display.isopy_cuts_and_stops), so it is
@@ -11,7 +13,9 @@ import numpy as np
 
 # (t, r, g, b) control points, t and colors in [0, 1]. Viridis/Inferno are close
 # perceptual approximations (a handful of anchor points interpolated), not exact
-# reproductions of the matplotlib tables.
+# reproductions of the matplotlib tables. Coolwarm is matplotlib's own anchor
+# list (its 'coolwarm' segment data): the same 256 colours as the background
+# window, without importing matplotlib at start-up.
 _STOPS: dict[str, list[tuple[float, float, float, float]]] = {
     "Grayscale": [
         (0.0, 0.0, 0.0, 0.0),
@@ -35,6 +39,41 @@ _STOPS: dict[str, list[tuple[float, float, float, float]]] = {
         (0.60, 0.865, 0.317, 0.226),
         (0.80, 0.988, 0.645, 0.039),
         (1.00, 0.988, 0.998, 0.645),
+    ],
+    "Coolwarm": [
+        (0.00000, 0.22981, 0.29872, 0.75368),
+        (0.03125, 0.26623, 0.35309, 0.80147),
+        (0.06250, 0.30387, 0.40654, 0.84496),
+        (0.09375, 0.34280, 0.45876, 0.88373),
+        (0.12500, 0.38301, 0.50942, 0.91739),
+        (0.15625, 0.42437, 0.55815, 0.94562),
+        (0.18750, 0.46667, 0.60456, 0.96815),
+        (0.21875, 0.50964, 0.64828, 0.98479),
+        (0.25000, 0.55295, 0.68893, 0.99538),
+        (0.28125, 0.59626, 0.72615, 0.99984),
+        (0.31250, 0.63918, 0.75960, 0.99815),
+        (0.34375, 0.68129, 0.78896, 0.99036),
+        (0.37500, 0.72219, 0.81395, 0.97657),
+        (0.40625, 0.76146, 0.83430, 0.95695),
+        (0.43750, 0.79869, 0.84979, 0.93169),
+        (0.46875, 0.83347, 0.86021, 0.90107),
+        (0.50000, 0.86540, 0.86541, 0.86540),
+        (0.53125, 0.89779, 0.84894, 0.82088),
+        (0.56250, 0.92413, 0.82738, 0.77451),
+        (0.59375, 0.94447, 0.80093, 0.72674),
+        (0.62500, 0.95885, 0.76977, 0.67801),
+        (0.65625, 0.96733, 0.73413, 0.62875),
+        (0.68750, 0.96995, 0.69427, 0.57938),
+        (0.71875, 0.96681, 0.65042, 0.53026),
+        (0.75000, 0.95800, 0.60284, 0.48178),
+        (0.78125, 0.94366, 0.55175, 0.43424),
+        (0.81250, 0.92394, 0.49731, 0.38797),
+        (0.84375, 0.89905, 0.43956, 0.34323),
+        (0.87500, 0.86919, 0.37831, 0.30027),
+        (0.90625, 0.83462, 0.31287, 0.25930),
+        (0.93750, 0.79563, 0.24128, 0.22053),
+        (0.96875, 0.75253, 0.15725, 0.18412),
+        (1.00000, 0.70567, 0.01556, 0.15023),
     ],
 }
 
