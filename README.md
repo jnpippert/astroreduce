@@ -226,7 +226,7 @@ After the WCS step the frames go through three tabs, in this order:
    - Then the **background window** shows one frame after the other, turned
      by 90° when it is taller than wide so the panels use the screen: the
      light at the top, its background model below and the residual (light -
-     model) at the bottom (light and residual in the same colormap). The
+     model) at the bottom, all three in the same colormap (coolwarm). The
      model is a polynomial fitted to the medians of 64 x 64 px blocks of the
      unmasked pixels with 3-sigma clipping. **Show Mask** (M) shows or hides
      the source mask.

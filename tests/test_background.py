@@ -446,6 +446,7 @@ def test_window_steps_through_the_frames(qtbot, tmp_path, monkeypatch):
     assert "Gradient" not in window.model_label.text()
     assert "turned 90°" in window.axes[0].get_title()  # tall frames are shown wide
     assert window._images[0].get_array().shape == (NX, NY)  # 300 rows x 200 columns, shown turned
+    assert {im.get_cmap().name for im in window._images} == {"coolwarm"}  # light, model and residual alike
     window.order_combo.setCurrentIndex(1)
     # tall frame, shown turned: the frame's +x points down on screen
     assert "Gradient 42.368 per 1000 px\ntowards 342° (frame" in window.model_label.text()
@@ -501,6 +502,7 @@ def test_window_in_relative_mode(qtbot, tmp_path, monkeypatch):
     assert window.reference_background.order == 1 and window.ref_label.text().startswith("Level ")
     assert window.model_label.text().startswith("Scale to the reference 1.0")
     assert window.mask_btn.text() == "Show Clipped Blocks"
+    assert {im.get_cmap().name for im in window._images} == {"coolwarm"}
     titles = [ax.get_title() for ax in window.axes]
     assert titles[1].startswith("Background, subtracted (offset + scale x reference background)")
     assert titles[2].startswith("Residual (light - scale x reference - offset)")

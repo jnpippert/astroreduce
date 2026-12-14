@@ -308,7 +308,7 @@ class BackgroundWindow(QMainWindow):
 
         f = self.frame
         ny, nx = f.light.shape
-        cmap = matplotlib.colormaps["coolwarm"].with_extremes(bad=MASKED_COLOR)  # light and residual alike
+        cmap = matplotlib.colormaps["coolwarm"].with_extremes(bad=MASKED_COLOR)  # all three panels alike
         lo, hi = zscale_cuts(f.light)  # of the background: the same with the mask shown or not
         light = f.light if self.mask_btn.isChecked() else f.unmasked
         title = "Light (sources masked)" if self.mask_btn.isChecked() else "Light"
@@ -323,7 +323,7 @@ class BackgroundWindow(QMainWindow):
             mlo, mhi = float(model.min()), float(model.max())
             if mhi - mlo < 1e-6:
                 mlo, mhi = mlo - 1, mhi + 1
-            panels += [("Background model", model, matplotlib.colormaps["viridis"], mlo, mhi),
+            panels += [("Background model", model, cmap, mlo, mhi),
                        ("Residual (light - model)", residual, cmap, -3 * spread, 3 * spread)]
             median = float(np.median(finite)) if finite.size else float("nan")
             self.residual_label.setText(f"Residual: median {median:+.3f}, scatter {spread:.3f}\n"
@@ -391,7 +391,7 @@ class BackgroundWindow(QMainWindow):
             if mhi - mlo < 1e-6:
                 mlo, mhi = mlo - 1, mhi + 1
             what = "offset + scale x reference background" if self.reference_background is not None else "offset"
-            panels += [(f"Background, subtracted ({what})", subtracted, matplotlib.colormaps["viridis"], mlo, mhi),
+            panels += [(f"Background, subtracted ({what})", subtracted, cmap, mlo, mhi),
                        ("Residual (light - scale x reference - offset)", residual, cmap, -3 * spread, 3 * spread)]
             median = float(np.median(finite)) if finite.size else float("nan")
             self.residual_label.setText(f"Residual: median {median:+.3f}, scatter {spread:.3f}\n"
