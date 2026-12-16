@@ -8,6 +8,7 @@ real tools or the network."""
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -503,6 +504,38 @@ def test_coadd_sh_needs_the_resampling(frames, fake_swarp):
     assert "-WEIGHT_TYPE NONE" in swarp_calls(fake_swarp)[-1][1]  # a.resamp.weight.fits missing
 
 
+def test_flux_scales_normalised_to_the_runs_median(tmp_path):
+    """SCAMP's FLXSCALE (SOLVE_PHOTOM Y) is relative to MAGZERO_OUT (~0.017 for these frames): divided by
+    the run's median (per PHOTINST) it is ~1 and the pixels stay in ADU; SCAMP's value goes to FLXSCRAW."""
+    catalogs = tmp_path / "astrometry"
+    catalogs.mkdir()
+    frames, raw = [], {"001": 0.0165, "002": 0.0170, "003": 0.0160, "004": 0.0}  # 004: not solved
+    for number, value in raw.items():
+        frame = write_frame(tmp_path / "reduced" / f"m33_r_qhy_20261202_{number}.fits")
+        (catalogs / f"{frame.stem}.head").write_text(
+            SCAMP_HEAD.format(ra=SOLVED_RA).replace("ASTRRMS2", f"FLXSCALE= {value!r} / x\nPHOTINST= 1 / x\nASTRRMS2"))
+        write_ldac(catalogs / f"{frame.stem}.ldac")
+        frames.append(frame)
+    for _ in range(2):  # a rerun gives the same
+        astrometry.solve_headers(frames, catalogs)
+    headers = [fits.getheader(f) for f in frames]
+    assert [h["FLXSCALE"] for h in headers] == pytest.approx([1.0, 0.0170 / 0.0165, 0.0160 / 0.0165, 1.0])
+    assert headers[1]["FLXSCRAW"] == pytest.approx(0.0170) and "FLXSCRAW" not in headers[3]
+    table = (catalogs / "quality.txt").read_text().splitlines()
+    assert table[0].split()[-1] == "FLXSCALE" and table[2].split()[-1] == "1.0303"
+
+    # two filters in one set of solutions: each normalised to its own median
+    solutions = {"g1": fits.Header({"FLXSCALE": 0.02, "PHOTINST": 1}), "g2": fits.Header({"FLXSCALE": 0.04, "PHOTINST": 1}),
+                 "r1": fits.Header({"FLXSCALE": 0.5, "PHOTINST": 2})}
+    assert astrometry.normalize_flux_scales(solutions) == pytest.approx({"g1": 2 / 3, "g2": 4 / 3, "r1": 1.0})
+
+
+def test_scamp_solves_the_photometry():
+    conf = (astrometry.ASTROMATIC_DIR / "scamp.conf").read_text()
+    assert re.search(r"^SOLVE_PHOTOM\s+Y\b", conf, re.M)
+    assert "FLXSCRAW" in (astrometry.ASTROMATIC_DIR / "resample.sh").read_text()  # kept in the resampled header
+
+
 def test_list_solved(frames, tmp_path):
     head = tmp_path / "x.head"
     head.write_text(SCAMP_HEAD.format(ra=SOLVED_RA).replace("ASTRRMS2", "FLXSCALE=   0.0 / x\nASTRRMS2"))
@@ -561,6 +594,8 @@ def test_script_runs_wcs_resampling_background_and_coadd(frames, tmp_path, fake_
     assert "-COMBINE_TYPE MEDIAN" in coadd_call[1] and "-NTHREADS 3" in coadd_call[1]
     assert f"{frames[0].stem}.resamp.fits" in coadd_call[1]
     assert (work / "coadd" / f"{work.name}.fits").exists()
+    for name in (f"{work.name}.tif", f"{work.name}.weight.tif"):  # also as TIFFs, for Photoshop
+        assert (work / "coadd" / name).exists() and f"TIFF written: coadd/{name}" in out
     assert (work / "resampled" / f"{frames[0].stem}.resamp.fits").exists()  # kept: Delete tmp files off
     assert (work / f"{work.name}.log").read_text().count("stack written") == 1
 

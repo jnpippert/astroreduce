@@ -10,6 +10,7 @@ from .coadd_tab import CoaddTab
 from .combination_tab import CombinationTab
 from .crop_tab import CropTab
 from .dark_tab import DarkTab
+from .files_tab import FilesTab
 from .flat_tab import FlatTab
 from .mask_tab import MaskTab
 from .overscan_tab import OverscanTab
@@ -32,6 +33,7 @@ AVAILABLE_TABS = [
     MaskTab,
     WCSTab,
     QualityTab,
+    FilesTab,
     ResamplingTab,
     BackgroundTab,
     CoaddTab,
@@ -51,6 +53,7 @@ __all__ = [
     "MaskTab",
     "WCSTab",
     "QualityTab",
+    "FilesTab",
     "ResamplingTab",
     "BackgroundTab",
     "CoaddTab",

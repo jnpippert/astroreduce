@@ -7,10 +7,10 @@ from test_masking import window  # noqa: F401 (fixture)
 
 
 def test_tabs_in_pipeline_order(window):  # noqa: F811
-    from astroreduce.tools import BackgroundTab, CoaddTab, QualityTab, ResamplingTab
+    from astroreduce.tools import BackgroundTab, CoaddTab, FilesTab, QualityTab, ResamplingTab
 
     kinds = [type(t) for t in window.tool_tabs]
-    assert kinds[-4:] == [QualityTab, ResamplingTab, BackgroundTab, CoaddTab]
+    assert kinds[-5:] == [QualityTab, FilesTab, ResamplingTab, BackgroundTab, CoaddTab]
     assert "combine" not in window.resampling_tab.settings()
     assert window.resampling_tab.settings()["method"] == "LANCZOS3"
     assert window.coadd_tab.settings() == {"combine": "MEDIAN"}

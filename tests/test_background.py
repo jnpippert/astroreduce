@@ -137,6 +137,14 @@ def test_binned_masks_mostly_masked_bins():
     out = bg.binned(data, keep, 2)
     assert np.isnan(out[0, 0]) and out[0, 1] == pytest.approx(6.5)  # 1 of 4 kept / 2 of 4 kept
     assert out[1, 0] == pytest.approx(data[2:4, 0:2].mean())
+    # medians, not means: one bright pixel (a faint star) does not lift its bin
+    skewed = np.array([[0, 0], [0, 10]], dtype=np.float32)
+    assert bg.binned(skewed, np.ones((2, 2), bool), 2)[0, 0] == 0.0
+    assert bg.binned(np.arange(9, dtype=np.float32).reshape(3, 3), np.ones((3, 3), bool), 3)[0, 0] == 4.0  # odd count
+    # a skewed sky in 18 x 18 px bins (as a 73 Mpx frame is shown): the bins sit on the pixel median, not the mean
+    sky = np.random.default_rng(2).gamma(2.0, 3.0, (360, 360)).astype(np.float32)
+    bins = bg.binned(sky, np.ones(sky.shape, bool), 18)
+    assert abs(float(np.median(bins)) - float(np.median(sky))) < 0.1 < float(sky.mean() - np.median(sky)) - 0.8
 
 
 # ------------------------------------------------------------ source mask
@@ -209,8 +217,9 @@ def galaxy(shape=RS) -> np.ndarray:
     return (400 * np.exp(-r2 * 1.1)).astype(np.float32)
 
 
-# (scale = transparency, sky level, x gradient, y gradient) of three frames
-SKIES = [(1.00, 100.0, 4.0, -2.0), (0.90, 130.0, -3.0, 1.0), (1.05, 90.0, 0.0, 5.0)]
+# (scale = transparency, sky level, x gradient, y gradient) of three frames; the relative fit has no
+# scale of its own (frame - reference = polynomial), so the frames share the transparency
+SKIES = [(1.00, 100.0, 4.0, -2.0), (1.00, 130.0, -3.0, 1.0), (1.00, 90.0, 0.0, 5.0)]
 
 
 def relative_frames(tmp_path, noise=1.0, skies=SKIES, folder="resampled") -> list:
@@ -283,8 +292,7 @@ def test_relative_fit_cancels_a_target_that_fills_the_frame(tmp_path, order):
     for frame, sky in zip(frames, SKIES):
         *_, blocks = bg.relative_blocks(frame, ref)
         model = bg.fit_relative(blocks, order)
-        # the scale relative to the reference's (frame 0's scale 1.0 is the median)
-        assert model.relative and model.ref_scale == pytest.approx(sky[0], abs=0.01)
+        assert model.relative and model.ref_scale == 1.0  # frame - reference: no scale
         kept.append(left_over(sky, model, reference_background))
     if order == 1:  # the skies are planes: every frame keeps the same sky, the frames match
         for other in kept[1:]:
@@ -295,16 +303,53 @@ def test_relative_fit_cancels_a_target_that_fills_the_frame(tmp_path, order):
         assert np.abs(kept[1] - kept[0]).max() > 3
 
 
-def test_relative_fit_of_a_flat_reference_keeps_scale_one():
-    data = plane(120.0, 3.0, 0.0)
-    blocks = bg.block_medians(data, np.ones(data.shape, bool), block=20, reference=np.full(data.shape, 100.0))
-    model = bg.fit_relative(blocks, 1)
-    assert model.ref_scale == 1.0 and model.level == pytest.approx(20.0, abs=1e-3)
-    assert model.coefficients[1] == pytest.approx(3.0, abs=1e-3)
+def test_relative_fit_is_a_polynomial_of_frame_minus_reference():
+    target = 5 * galaxy((NY, NX))
+    data = plane(120.0, 3.0, 0.0) + target
+    blocks = bg.block_medians(data, np.ones(data.shape, bool), block=20, reference=100.0 + target)
+    model = bg.fit_relative(blocks, 1)  # the target cancels: frame - reference = 20 + 3 x
+    # (up to the block medians: frame and reference medians fall on other pixels where the target is steep)
+    assert model.ref_scale == 1.0 and model.level == pytest.approx(20.0, abs=0.02)
+    assert model.coefficients[1] == pytest.approx(3.0, abs=0.02) and model.coefficients[2] == pytest.approx(0, abs=0.02)
+    assert model.describe().startswith("reference + offset Linear gradient: level 20.0")
     one = bg.block_medians(data, np.ones(data.shape, bool), block=400, reference=galaxy(data.shape))
-    assert len(one.values) == 1 and bg.fit_relative(one, 0).ref_scale == 1.0  # no block to spare for a scale
+    assert len(one.values) == 1 and bg.fit_relative(one, 0).nblocks == 1
     with pytest.raises(ValueError, match="no reference"):
         bg.fit_relative(bg.block_medians(data, np.ones(data.shape, bool), block=20), 0)
+
+
+def test_sky_level_of_each_frame_in_raw_adu(tmp_path):
+    """Raw frame = T x target + sky. The resampling scales it by FLXSCALE s = 1 / T (relative to the median):
+    s x frame = target + s x sky, and frame - reference is target-free. The relative offset plus the
+    reference background, divided by s, is the frame's own raw sky."""
+    rng = np.random.default_rng(5)
+    target = np.zeros(RS, np.float32)
+    target[200:440, 120:330] = 400.0  # masked in the reference: its background comes from the rest
+    keep = np.ones(RS, np.uint8)
+    keep[190:450, 110:340] = 0
+    mask = tmp_path / "source_mask.fits"
+    fits.writeto(mask, keep, grid_header(shape=RS))
+    skies = {"a": (1.0, 100.0), "b": (0.8, 130.0), "c": (1.1, 90.0)}  # transparency, raw sky (flat)
+    frames = []
+    for name, (transparency, sky) in skies.items():
+        scale = 1 / transparency
+        raw = transparency * target + sky + rng.normal(0, 1.0, RS).astype(np.float32)
+        header = grid_header(shape=RS)
+        header["FLXSCAPP"], header["FLXSCALE"] = scale, 1.0
+        frames.append(write_resampled(tmp_path / "resampled" / f"{name}.resamp.fits", scale * raw, header))
+    reference = bg.build_reference(frames, tmp_path / "reference.fits")
+    ref, ref_keep, _ = bg.load_reference(reference, mask)
+    reference_background = bg.fit(bg.block_medians(ref, ref_keep), 0)
+    for frame, (_, sky) in zip(frames, skies.values()):
+        *_, blocks = bg.relative_blocks(frame, ref)
+        model = bg.fit_relative(blocks, 0)
+        assert abs(model.nblocks - len(blocks.values)) <= 1  # the target cancels: nothing to clip
+        flux = bg.applied_flux_scale(fits.getheader(frame))
+        assert bg.sky_level(model, reference_background, flux) == pytest.approx(sky, abs=0.3)
+    assert bg.sky_level(model, None, 1.0) is None  # the offset alone has no absolute level
+    per_frame = bg.BackgroundModel(0, [125.0], *bg._frame_geometry(RS))
+    assert bg.sky_level(per_frame, None, 1.25) == pytest.approx(100.0)
+    assert bg.applied_flux_scale(fits.Header()) == 1.0
 
 
 def test_reference_must_be_on_the_frames_grid():
@@ -348,6 +393,7 @@ def test_combined_and_models_yaml_of_the_relative_mode(tmp_path):
     data, header = fits.getdata(frame, header=True)
     np.testing.assert_allclose(data, 0, atol=1e-3)
     assert header["BKGMODE"] == "relative" and header["BKGSCALE"] == pytest.approx(0.9)
+    assert header["BKGSKY"] == pytest.approx(85.0)  # the level subtracted, no flux scale applied
     assert header["BKGORDER"] == 1 and "relative fit: scale 0.9000" in str(header["HISTORY"])
 
 
@@ -396,7 +442,7 @@ def test_cli_relative_mode(tmp_path):
                  "--mask", mask, "--reference", "background/reference.fits", *frames)
     assert result.returncode == 0, result.stdout + result.stderr
     models = bg.load_models(tmp_path / "background" / "models.yaml")
-    assert [m.ref_scale for m in models.values()] == pytest.approx([s[0] for s in SKIES], abs=0.02)
+    assert [m.ref_scale for m in models.values()] == [1.0, 1.0, 1.0]
     reference_background = bg.load_reference_background(tmp_path / "background" / "models.yaml")
     assert reference_background.order == 1
     result = run("subtract", "--models", "background/models.yaml", *frames)
@@ -406,13 +452,13 @@ def test_cli_relative_mode(tmp_path):
         assert abs(float(np.median(other - cleaned[0]))) < 0.5
 
     # another night against this night's reference: its frames match this night's
-    night2 = relative_frames(tmp_path, skies=[(0.8, 300.0, 10.0, 0.0), (0.85, 280.0, 8.0, -3.0)], folder="night2")
+    night2 = relative_frames(tmp_path, skies=[(1.0, 300.0, 10.0, 0.0), (1.0, 280.0, 8.0, -3.0)], folder="night2")
     result = run("fit", "--auto", "--order", "1", "--ref-order", "1", "--models", "night2/models.yaml",
                  "--mask", mask, "--reference", "background/reference.fits", *night2)
     assert result.returncode == 0, result.stdout + result.stderr
     assert run("subtract", "--models", "night2/models.yaml", *night2).returncode == 0
-    for frame, scale in zip(night2, (0.8, 0.85)):
-        assert abs(float(np.median(fits.getdata(frame)[:, 20:] / scale - cleaned[0]))) < 0.5
+    for frame in night2:
+        assert abs(float(np.median(fits.getdata(frame)[:, 20:] - cleaned[0]))) < 0.5
 
     # a reference of another grid, frames of different sizes: errors, not tracebacks
     shifted = tmp_path / "shifted.fits"
@@ -442,12 +488,15 @@ def test_window_steps_through_the_frames(qtbot, tmp_path, monkeypatch):
     window = BackgroundWindow(frames, None, models_path, earlier)
     qtbot.addWidget(window)
     assert window.counter.text() == "Frame 1 / 3" and not window.back_btn.isEnabled()
+    assert window.name_label.text() == f"{frames[0].name}\nFlux scale: none (not solved by SCAMP)"
+    assert window.sky_label.text() == f"Sky at the centre {window.model.level:.2f} ADU (raw frame)"  # no flux scale
     assert window.order_combo.currentData() == 0 and window.model_label.text().startswith("Level 100.")
     assert "Gradient" not in window.model_label.text()
     assert "turned 90°" in window.axes[0].get_title()  # tall frames are shown wide
     assert window._images[0].get_array().shape == (NX, NY)  # 300 rows x 200 columns, shown turned
     assert {im.get_cmap().name for im in window._images} == {"coolwarm"}  # light, model and residual alike
     window.order_combo.setCurrentIndex(1)
+    assert window._images[1].get_clim() == window._images[0].get_clim()  # model in the light's cuts
     # tall frame, shown turned: the frame's +x points down on screen
     assert "Gradient 42.368 per 1000 px\ntowards 342° (frame" in window.model_label.text()
     assert "on screen 252°" in window.model_label.text()
@@ -481,6 +530,45 @@ def test_window_steps_through_the_frames(qtbot, tmp_path, monkeypatch):
     assert bg.load_models(models_path)[frames[1].name].order == 1  # the earlier run's order, kept
 
 
+def test_window_residual_median_of_a_skewed_sky(qtbot, tmp_path, monkeypatch):
+    """A sky with a bright tail (faint sources, low counts): its pixel median is ~1 below its mean. The fit
+    (block medians) finds the median; the residual (label and panel) must be centred on it too: bins of
+    means would sit ~1 above the fitted level although the level is right, so the display bins are medians."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from astroreduce.background_window import BackgroundWindow
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    rng = np.random.default_rng(9)
+    sky = 8.0 + rng.gamma(2.0, 3.0, RS).astype(np.float32) - 6.0  # mean 8, median ~7.03
+    frame = write_resampled(tmp_path / "skew.resamp.fits", sky)
+    window = BackgroundWindow([frame], None, None)
+    qtbot.addWidget(window)
+    median = float(np.median(sky))
+    assert window.model.level == pytest.approx(median, abs=0.05) and abs(float(sky.mean()) - median) > 0.9
+    assert abs(window._residual_median) < 0.03
+    assert window.residual_label.text().startswith(f"Residual: median {window._residual_median:+.3f} (background")
+    # the residual panel: centred on 0 (bins of 2 x 2 px here still lean a little to the tail; bin means: +0.7)
+    residual = window._images[2].get_array().filled(np.nan)
+    assert abs(float(np.nanmedian(residual))) < 0.2
+    window.order_combo.setCurrentIndex(window.order_combo.findData(5))  # the sample follows any degree
+    assert abs(window._residual_median) < 0.05
+    window.accept()
+
+
+def test_residual_median_of_a_pixel_sample():
+    data = plane(100.0, 4.0, -2.0)
+    keep = np.ones(data.shape, bool)
+    keep[:, :50] = False
+    sample = bg.pixel_sample(data, keep, points=5000)
+    assert 5000 / 2 < sample[0].size <= 5000 and sample[0].min() >= 50  # every n-th kept pixel only
+    model = bg.fit(bg.block_medians(data, keep, block=20), 1)
+    assert bg.residual_median(model, sample) == pytest.approx(0.0, abs=1e-3)
+    flat = bg.BackgroundModel(0, [99.0], *bg._frame_geometry(data.shape))
+    assert bg.residual_median(flat, bg.pixel_sample(data, np.ones(data.shape, bool))) == pytest.approx(1.0, abs=0.01)
+    assert np.isnan(bg.residual_median(flat, bg.pixel_sample(data, np.zeros(data.shape, bool))))
+
+
 def test_window_in_relative_mode(qtbot, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
@@ -488,6 +576,8 @@ def test_window_in_relative_mode(qtbot, tmp_path, monkeypatch):
 
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
     frames = relative_frames(tmp_path)
+    with fits.open(frames[0], mode="update") as hdul:  # as the resampling leaves it (astroreduce.resampling)
+        hdul[0].header["FLXSCAPP"], hdul[0].header["FLXSCALE"] = 1.05, 1.0
     data = fits.getdata(frames[2])
     data[100:300, 40:240] += 300  # a satellite trail's worth of difference to the reference
     fits.writeto(frames[2], data, fits.getheader(frames[2]), overwrite=True)
@@ -498,32 +588,217 @@ def test_window_in_relative_mode(qtbot, tmp_path, monkeypatch):
                               reference_background=earlier)
     qtbot.addWidget(window)
     assert window.relative and "relative" in window.windowTitle()
+    assert window.name_label.text().endswith("Flux scale 1.050 (SCAMP, applied)")  # frame 0: see above
+    assert window.sky_label.text().startswith("Sky at the centre ") and "/ flux scale 1.050)" in window.sky_label.text()
+    sky = bg.sky_level(window.model, window.reference_background, 1.05)
+    assert f"{sky:.2f} ADU" in window.sky_label.text()
     assert window.ref_combo.currentData() == 1  # the earlier run's reference background order
     assert window.reference_background.order == 1 and window.ref_label.text().startswith("Level ")
-    assert window.model_label.text().startswith("Scale to the reference 1.0")
-    assert window.mask_btn.text() == "Show Clipped Blocks"
+    assert window.model_label.text().startswith("Offset ") and "Scale" not in window.model_label.text()
+    assert window.mask_btn.text() == "Show Mask"
+    # the source mask drawn on the reference, applied to the frame: the galaxy masked, the corners shown
+    view_mask = ~np.isfinite(window.frame.light) & np.isfinite(window.frame.unmasked)
+    assert view_mask.any() and view_mask[view_mask.shape[0] // 2, view_mask.shape[1] // 2]
+    centre = (view_mask.shape[1] // 2, view_mask.shape[0] // 2)  # shown turned
+    assert all(np.ma.getmaskarray(window._images[i].get_array())[centre] for i in (0, 2))  # top and bottom
     assert {im.get_cmap().name for im in window._images} == {"coolwarm"}
+    assert window._images[1].get_clim() == window._images[0].get_clim()  # subtracted in the light's cuts
     titles = [ax.get_title() for ax in window.axes]
-    assert titles[1].startswith("Background, subtracted (offset + scale x reference background)")
-    assert titles[2].startswith("Residual (light - scale x reference - offset)")
+    assert titles[0].startswith("Light - reference (sources masked)")
+    assert titles[1].startswith("Background model (offset to the reference)")
+    assert titles[2].startswith("Light - background (offset + reference background) (sources masked)")
+    assert window.residual_label.text().startswith("Fit residual (light - reference - model)")
+    # the top panel is light - reference, the bottom one the frame as it will be: light - (offset + ref. background)
+    f = window.frame
+    expected = np.rot90(f.light - window._ref_view[:f.light.shape[0], :f.light.shape[1]])
+    assert np.allclose(window._images[0].get_array().filled(np.nan), expected, equal_nan=True)
+    f, m = window.frame, window.model
+    subtracted = bg.evaluate(bg.combined(m, window.reference_background), f.shape, f.step)
+    expected = np.rot90(f.light - subtracted[:f.light.shape[0], :f.light.shape[1]])
+    assert np.allclose(window._images[2].get_array().filled(np.nan), expected, equal_nan=True)
     window.ref_combo.setCurrentIndex(0)
     assert window.reference_background.order == 0
     window.order_combo.setCurrentIndex(1)
     assert "Gradient " in window.model_label.text()
     window.accept()
     window.accept()
-    # the frame with the trail: its blocks clipped, shown masked
+    # the frame with the trail: its blocks clipped from the fit (the display shows the source mask)
     assert window.index == 2 and window.model.nblocks < len(window.frame.blocks.values)
     assert clipped_view(window.frame.blocks, window.frame.light.shape).any()
-    assert window.axes[0].get_title().startswith("Light (clipped blocks masked)")
+    assert window.axes[0].get_title().startswith("Light - reference (sources masked)")
     window.mask_btn.setChecked(False)
-    assert window.axes[0].get_title().startswith("Light - ")
-    assert window.model.ref_scale == pytest.approx(1.05, abs=0.02)
+    assert window.axes[0].get_title() == "Light - reference - turned 90°"
+    assert window.model.ref_scale == 1.0
     window.accept()
     assert window.finished
     saved = yaml.safe_load(models_path.read_text())
     assert saved["mode"] == "relative" and saved["reference_background"]["order"] == 0
     assert len(saved["frames"]) == 3 and all("ref_scale" in m for m in saved["frames"].values())
+
+
+# ------------------------------------------------------------ refine mask
+
+
+@pytest.fixture
+def refining_maskfits(tmp_path):
+    """Fake maskfits for Refine Mask: logs how many pixels of the image it
+    is opened on are NaN (the mask so far), then 'quick exports' a mask with
+    the box FAKE_MASK_BOX (y0,y1,x0,x1) masked - nothing with
+    FAKE_MASKFITS_NO_EXPORT."""
+    tool = tmp_path / "refinebin" / "maskfits"
+    tool.parent.mkdir()
+    tool.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import os, sys
+        import numpy as np
+        from astropy.io import fits
+        data, header = fits.getdata(sys.argv[-1], header=True)
+        with open({str(tmp_path / "refine_calls.log")!r}, "a") as log:
+            log.write(f"{{os.getcwd()}} :: {{sys.argv[-1]}} :: {{int(np.isnan(data).sum())}} :: {{' '.join(sys.argv[1:-1])}}\\n")
+        if os.environ.get("FAKE_MASKFITS_NO_EXPORT"):
+            sys.exit(0)
+        y0, y1, x0, x1 = (int(v) for v in os.environ.get("FAKE_MASK_BOX", "0,10,0,10").split(","))
+        mask = np.ones(data.shape, dtype=np.uint8)
+        mask[y0:y1, x0:x1] = 0
+        header["OBJECT"] = "MASK"
+        fits.writeto("mask_" + sys.argv[-1], mask, header)
+        """))
+    tool.chmod(0o755)
+    return tool
+
+
+def refine_calls(tmp_path) -> list:
+    """(working directory, image, NaN pixels) of every fake maskfits call."""
+    return [tuple(line.split(" :: ")[:3]) for line in (tmp_path / "refine_calls.log").read_text().splitlines()]
+
+
+def refine_options(tmp_path) -> list:
+    """The maskfits options of every fake maskfits call."""
+    return [line.split(" :: ")[3] for line in (tmp_path / "refine_calls.log").read_text().splitlines()]
+
+
+def test_refine_image_and_merge_masks(tmp_path):
+    weight = np.ones((NY, NX))
+    weight[:, :20] = 0  # uncovered
+    frame = write_resampled(tmp_path / "resampled" / "f0.resamp.fits", plane(), weight=weight)
+    old = np.ones((NY, NX), np.uint8)
+    old[100:120, 50:80] = 0  # 600 px masked so far
+    mask = tmp_path / "background" / "source_mask.fits"
+    mask.parent.mkdir()
+    fits.writeto(mask, old, grid_header())
+    image = bg.refine_image(frame, mask, tmp_path / "refine" / frame.name)
+    data = fits.getdata(image)
+    assert np.isnan(data[100:120, 50:80]).all() and np.isnan(data[:, :20]).all()
+    assert np.isfinite(data).sum() == NY * (NX - 20) - 600 and fits.getval(image, "DATE-OBS") == "2026-12-02T20:00:00"
+
+    new = np.ones((NY, NX), np.uint8)
+    new[110:130, 50:80] = 0  # half of it masked already
+    fits.writeto(tmp_path / "new.fits", new)
+    assert bg.merge_masks(frame, mask, tmp_path / "new.fits", mask) == 300  # the mask so far, replaced
+    merged = fits.getdata(mask)
+    assert (merged[100:130, 50:80] == 0).all() and merged.sum() == NY * NX - 900
+    keep = bg.source_mask_for(merged, fits.getheader(mask), fits.getheader(frame))  # still on the grid
+    assert keep.sum() == NY * NX - 900
+
+    # no mask so far: just the new one
+    assert bg.merge_masks(frame, None, tmp_path / "new.fits", tmp_path / "first.fits") == 600
+    fits.writeto(tmp_path / "small.fits", np.ones((10, 10), np.uint8))
+    with pytest.raises(ValueError, match="the refined mask is 10 x 10 px"):
+        bg.merge_masks(frame, None, tmp_path / "small.fits", tmp_path / "x.fits")
+
+
+def test_window_refine_mask_per_frame(qtbot, tmp_path, monkeypatch, refining_maskfits):
+    from PySide6.QtWidgets import QMessageBox
+
+    from astroreduce.background_window import BackgroundWindow
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    frames = []
+    for i in range(2):
+        data = plane(level=100 + i)
+        data[150:250, 0:130] += 50  # a source nobody masked
+        frames.append(write_resampled(tmp_path / "resampled" / f"f{i}.resamp.fits", data))
+    models_path = tmp_path / "background" / "models.yaml"
+    window = BackgroundWindow(frames, None, models_path, maskfits=str(refining_maskfits))
+    qtbot.addWidget(window)
+    window.order_combo.setCurrentIndex(1)
+    window.accept()  # frame 1 accepted with the source in its fit
+    before = bg.load_models(models_path)[frames[0].name]
+    assert window.index == 1 and window.refine_btn.isEnabled()
+
+    monkeypatch.setenv("FAKE_MASK_BOX", "150,250,0,130")
+    window.refine_btn.click()
+    assert not window.accept_btn.isEnabled() and "maskfits is open" in window.mask_status.text()
+    qtbot.waitUntil(lambda: window._maskfits_process is None, timeout=30000)
+    assert window.mask_status.text() == "Mask refined: 13000 px more masked"
+    (cwd, image, nans), = refine_calls(tmp_path)
+    assert image == "f0.resamp_masked.fits" and nans == "0" and Path(cwd) == tmp_path / "background" / "refine"
+    mask = tmp_path / "background" / "source_mask.fits"
+    assert window.source_mask == mask and fits.getdata(mask).sum() == NY * NX - 13000
+    assert not (tmp_path / "background" / "refine").exists()
+    assert window.accept_btn.isEnabled() and window.order_combo.currentData() == 1
+    # the accepted frame fitted again with the new mask, same order; the source no longer pulls the fit
+    after = bg.load_models(models_path)[frames[0].name]
+    assert after.order == 1 and after.nblocks < before.nblocks
+    assert abs(after.level - 100) < abs(before.level - 100) and abs(after.level - 100) < 0.5
+    assert yaml.safe_load(models_path.read_text())["source_mask"] == str(mask)
+
+    # again: the mask so far is blanked in maskfits, only the new box is added
+    monkeypatch.setenv("FAKE_MASK_BOX", "0,10,0,10")
+    window.refine_btn.click()
+    qtbot.waitUntil(lambda: window._maskfits_process is None, timeout=30000)
+    assert refine_calls(tmp_path)[1][2] == "13000" and window.mask_status.text().endswith("100 px more masked")
+    assert set(refine_options(tmp_path)) == {"-s 10 -c coolwarm"}  # smoothed, coolwarm
+
+    # nothing exported: the mask stays
+    monkeypatch.setenv("FAKE_MASKFITS_NO_EXPORT", "1")
+    window.refine_btn.click()
+    qtbot.waitUntil(lambda: window._maskfits_process is None, timeout=30000)
+    assert "no mask exported" in window.mask_status.text() and fits.getdata(mask).sum() == NY * NX - 13100
+    window.accept()
+    assert window.finished
+
+
+def test_window_refine_mask_relative(qtbot, tmp_path, monkeypatch, refining_maskfits):
+    from PySide6.QtWidgets import QMessageBox
+
+    from astroreduce.background_window import BackgroundWindow
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    frames = relative_frames(tmp_path)
+    reference = bg.build_reference(frames, tmp_path / "background" / "reference.fits")
+    mask = tmp_path / "background" / "source_mask.fits"
+    corner_mask(tmp_path).rename(mask)
+    models_path = tmp_path / "background" / "models.yaml"
+    window = BackgroundWindow(frames, mask, models_path, reference=reference, maskfits=str(refining_maskfits))
+    qtbot.addWidget(window)
+    blocks = window.reference_background.nblocks
+    offset = window.model.level
+    monkeypatch.setenv("FAKE_MASK_BOX", "0,128,0,448")  # the bottom corners too
+    masked_before = int(np.isnan(window.frame.light).sum())
+    window.refine_btn.click()
+    qtbot.waitUntil(lambda: window._maskfits_process is None, timeout=30000)
+    assert np.isnan(window.frame.light).sum() > masked_before  # the light shows the refined mask
+    (_, image, nans), = refine_calls(tmp_path)
+    assert image == "reference_masked.fits" and int(nans) == int((fits.getdata(corner_mask(tmp_path)) == 0).sum())
+    assert window.mask_status.text().startswith("Mask refined: ")
+    assert window.reference_background.nblocks < blocks  # the reference's background fitted again
+    assert window.model.level == offset  # the frames' relative fits do not use the mask
+    window.accept()
+    saved = yaml.safe_load(models_path.read_text())
+    assert saved["source_mask"] == str(mask) and saved["reference_background"]["nblocks"] < blocks
+
+
+def test_window_refine_mask_without_maskfits(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from astroreduce.background_window import BackgroundWindow
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    frame = write_resampled(tmp_path / "f0.resamp.fits", plane())
+    window = BackgroundWindow([frame], None, None, maskfits=str(tmp_path / "no-maskfits"))
+    qtbot.addWidget(window)
+    assert not window.refine_btn.isEnabled() and "maskfits not found" in window.refine_btn.toolTip()
 
 
 # --------------------------------------------------------------- pipeline
@@ -538,7 +813,7 @@ def fake_maskfits(tmp_path):
     tool.write_text(textwrap.dedent(f"""\
         #!/usr/bin/env bash
         echo "$PWD :: $@" >> {tmp_path}/maskfits_calls.log
-        {sys.executable} - "$1" <<'EOF'
+        {sys.executable} - "${{@: -1}}" <<'EOF'
         import sys
         import numpy as np
         from astropy.io import fits
@@ -567,7 +842,8 @@ def test_pipeline_runs_the_background_step(frames, tmp_path, fake_swarp, fake_ma
     assert out.index("Resampling ###") < out.index("Background ###") < out.index("Coadd ###")
     (call,) = (tmp_path / "maskfits_calls.log").read_text().splitlines()
     cwd, args = call.split(" :: ")
-    assert Path(cwd).resolve() == (work / "resampled").resolve() and args == f"{frames[0].stem}.resamp.fits"
+    assert Path(cwd).resolve() == (work / "resampled").resolve()
+    assert args == f"-s 10 -c coolwarm {frames[0].stem}.resamp.fits"  # smoothed, coolwarm
     assert (work / "background" / "source_mask.fits").exists()
     assert "background models: 2 of 2 frames" in out and "subtracted from 2 of 2 frames" in out
     models = yaml.safe_load((work / "background" / "models.yaml").read_text())
@@ -594,7 +870,7 @@ def test_pipeline_runs_the_background_step(frames, tmp_path, fake_swarp, fake_ma
     assert (work / "background" / "reference.weight.fits").exists()
     (call,) = (tmp_path / "maskfits_calls.log").read_text().splitlines()
     cwd, args = call.split(" :: ")
-    assert Path(cwd).resolve() == (work / "background").resolve() and args == "reference.fits"
+    assert Path(cwd).resolve() == (work / "background").resolve() and args == "-s 10 -c coolwarm reference.fits"
     models = yaml.safe_load((work / "background" / "models.yaml").read_text())
     assert models["mode"] == "relative" and models["reference"] == "background/reference.fits"
     for frame in frames:
@@ -620,7 +896,7 @@ def test_pipeline_runs_the_background_step(frames, tmp_path, fake_swarp, fake_ma
     linked = work / "background" / "external_reference.fits"
     assert linked.is_symlink() and linked.resolve() == night1.resolve()
     (call,) = (tmp_path / "maskfits_calls.log").read_text().splitlines()
-    assert call.endswith(" :: external_reference.fits")
+    assert call.endswith(" :: -s 10 -c coolwarm external_reference.fits")
     models = yaml.safe_load((work / "background" / "models.yaml").read_text())
     assert models["reference_file"] == str(night1.resolve())
 
@@ -648,7 +924,7 @@ def test_pipeline_runs_the_background_step(frames, tmp_path, fake_swarp, fake_ma
     result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0 and "source mask of the reference night" not in result.stdout
-    assert (tmp_path / "maskfits_calls.log").read_text().strip().endswith(" :: external_reference.fits")
+    assert (tmp_path / "maskfits_calls.log").read_text().strip().endswith(" :: -s 10 -c coolwarm external_reference.fits")
     config["background"]["reference"] = str(tmp_path / "missing.fits")
     (work / "config.yaml").write_text(yaml.safe_dump(config))
     result = subprocess.run([*command(work, python=sys.executable), "--no-reduction"], cwd=tmp_path, env=env,

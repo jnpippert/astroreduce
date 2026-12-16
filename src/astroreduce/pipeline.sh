@@ -9,6 +9,9 @@
 #   --python      interpreter with astroreduce (and astropype) installed (default: $ASTROPYPE_PYTHON or python3)
 #   --nproc       cores (default: the config's nproc)
 #   --no-reduction  skip step 1 (redo astrometry/stack on the existing reduced/)
+# With archived runs in config.yaml (the Select Files tab, Use Archived), the
+# run starts at step 3 on the reduced frames of those runs (read only; masks
+# and WCS solution in them already): steps 1, masks and 2 are skipped.
 #   --no-mask       skip maskfits,  --no-wcs  skip step 2,  --no-resample  skip step 3
 #   --no-background skip step 4,    --no-coadd  skip step 5 (e.g. --no-resample
 #                   alone: stack the existing resampled/ again)
@@ -33,10 +36,14 @@
 #                            per frame mode: maskfits on the first resampled
 #                            frame. Quick export (Ctrl+S), close; then a window
 #                            to fit (constant / linear gradient) and accept each
-#                            frame's background -> background/models.yaml;
+#                            frame's background -> background/models.yaml
+#                            (Refine Mask there: maskfits again, on what is
+#                            still unmasked, added to background/source_mask.fits);
 #                            the models are subtracted from resampled/*.resamp.fits
 #   5) coadd                 SWarp (astromatic/coadd.sh)      -> coadd/<work dir>.fits
-#                            the resampled frames stacked onto that grid
+#                            the resampled frames stacked onto that grid; the
+#                            stack and its weight map also as 16-bit TIFFs
+#                            (python -m astroreduce.tiff) -> coadd/<work dir>(.weight).tif
 # Everything printed also goes into <work dir>/<work dir name>.log.
 # SExtractor/SCAMP/SWarp configs: always those in astromatic/ next to this
 # script (no copies per run); the run's settings (cores, VizieR server,
@@ -56,7 +63,7 @@ NO_BACKGROUND=0
 NO_COADD=0
 
 help() {
-    sed -n '2,31p' "$PIPELINE_SH" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -uo pipefail/p' "$PIPELINE_SH" | sed '$d' | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -94,7 +101,7 @@ LOG="$(basename "$WORKDIR").log"
 # the run's settings: NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, RESAMPLE,
 # RESAMPLE_ARGS, BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, BACKGROUND_REUSE_MASK, COADD, COADD_ARGS,
 # KEEP_RESAMPLED,
-# MASK_SATELLITES, MASKFITS, RUN_LABEL
+# MASK_SATELLITES, MASKFITS, RUN_LABEL, ARCHIVED, ARCHIVED_FRAMES, ARCHIVED_NOTES, RENORMALIZE_FLUX
 SETTINGS="$("$PYTHON" -m astroreduce.pipeline "$CONFIG" --shell-settings 2>&1)"
 STATUS=$?
 eval "$SETTINGS" 2>/dev/null
@@ -109,6 +116,10 @@ fi
 [[ $NO_RESAMPLE -eq 1 ]] && RESAMPLE=0
 [[ $NO_BACKGROUND -eq 1 ]] && BACKGROUND=0
 [[ $NO_COADD -eq 1 ]] && COADD=0
+if [[ "${ARCHIVED:-0}" == 1 ]]; then  # Select Files: archived runs, reduced (masked, solved) already
+    MASK_SATELLITES=0
+    SOLVE_WCS=0
+fi
 export TQDM_DISABLE=1  # no progress bars in the logfile
 
 reduced_frames() {  # FRAMES=(reduced/*.fits), without the weight maps (*.weight.fits)
@@ -128,7 +139,10 @@ main() {
     echo "    rerun: bash $PIPELINE_SH $WORKDIR --python $PYTHON"
 
     # 1) basic reduction: masters, overscan, crop, bias, dark, flat, rotation
-    if [[ $NO_REDUCTION -eq 1 ]]; then
+    if [[ "${ARCHIVED:-0}" == 1 ]]; then
+        echo "archived runs (Select Files): ${#ARCHIVED_FRAMES[@]} reduced frames - reduction, masks and WCS skipped"
+        for NOTE in ${ARCHIVED_NOTES[@]+"${ARCHIVED_NOTES[@]}"}; do echo "    $NOTE"; done
+    elif [[ $NO_REDUCTION -eq 1 ]]; then
         echo "basic reduction skipped (--no-reduction)"
     else
         "$PYTHON" -m astroreduce.pipeline "$CONFIG" --no-logfile --nproc "$NPROC"
@@ -171,7 +185,12 @@ main() {
     # 3) resampling: SWarp, the frames SCAMP solved onto one grid
     if [[ "$RESAMPLE" == 1 ]]; then
         reduced_frames
-        if [[ "$SOLVE_WCS" == 1 ]] && [[ ${#FRAMES[@]} -gt 0 ]]; then
+        FLUX_ARG=()
+        if [[ "${ARCHIVED:-0}" == 1 ]]; then  # the solved frames of the archived runs (archived.frames)
+            FRAMES=(${ARCHIVED_FRAMES[@]+"${ARCHIVED_FRAMES[@]}"})
+            echo "resampling the ${#FRAMES[@]} frames of the archived runs"
+            [[ "${RENORMALIZE_FLUX:-0}" == 1 ]] && FLUX_ARG=(--renormalize-flux)
+        elif [[ "$SOLVE_WCS" == 1 ]] && [[ ${#FRAMES[@]} -gt 0 ]]; then
             SOLVED=()
             while IFS= read -r FRAME; do SOLVED+=("$FRAME"); done \
                 < <("$PYTHON" -m astroreduce.astrometry --list-solved "${FRAMES[@]}")
@@ -182,7 +201,8 @@ main() {
         fi
         if [[ ${#FRAMES[@]} -gt 0 ]]; then
             bash "$ASTROMATIC/resample.sh" --configs "$ASTROMATIC" --outdir resampled --python "$PYTHON" \
-                --nthreads "$NPROC" ${RESAMPLE_ARGS[@]+"${RESAMPLE_ARGS[@]}"} "${FRAMES[@]}"
+                --nthreads "$NPROC" ${FLUX_ARG[@]+"${FLUX_ARG[@]}"} \
+                ${RESAMPLE_ARGS[@]+"${RESAMPLE_ARGS[@]}"} "${FRAMES[@]}"
         else
             echo "no frames to resample: SWarp skipped"
         fi
@@ -249,7 +269,9 @@ main() {
                     echo "~~~~~~~~~~ quick export (Ctrl+S) the mask, then close maskfits"
                 fi
                 rm -f background/source_mask.fits
-                (cd "$(dirname "$MASK_ON")" && "$MASKFITS" "$(basename "$MASK_ON")") \
+                # smoothed (Gaussian sigma 10 px) and in coolwarm: faint extended sources stand out
+                # (as astroreduce.background.SOURCE_MASK_MASKFITS_ARGS, also used by Refine Mask)
+                (cd "$(dirname "$MASK_ON")" && "$MASKFITS" -s 10 -c coolwarm "$(basename "$MASK_ON")") \
                     || echo "WARNING: maskfits ended with an error - using the mask exported so far"
                 "$PYTHON" -m astroreduce.background mask --out background/source_mask.fits "$MASK_ON"
             fi
@@ -258,7 +280,8 @@ main() {
             echo "##PROGRESS 2 3 background: fit each frame's background and accept it"
             echo "~~~~~~~~~~ background window: pick constant or linear gradient, accept each frame (Return)"
             if ! "$PYTHON" -m astroreduce.background fit --models background/models.yaml \
-                ${MASK_ARG[@]+"${MASK_ARG[@]}"} ${REFERENCE_ARG[@]+"${REFERENCE_ARG[@]}"} "${RESAMPLED[@]}"; then
+                --maskfits "$MASKFITS" ${MASK_ARG[@]+"${MASK_ARG[@]}"} ${REFERENCE_ARG[@]+"${REFERENCE_ARG[@]}"} \
+                "${RESAMPLED[@]}"; then
                 echo "ERROR pipeline.sh: the background fit failed"
                 exit 1
             fi
@@ -272,6 +295,9 @@ main() {
     if [[ "$COADD" == 1 ]]; then
         bash "$ASTROMATIC/coadd.sh" --configs "$ASTROMATIC" --resampled resampled --outdir coadd \
             --name "$(basename "$WORKDIR")" --nthreads "$NPROC" ${COADD_ARGS[@]+"${COADD_ARGS[@]}"}
+        # the stack and its weight map also as 16-bit TIFFs (e.g. for Photoshop)
+        STACK="coadd/$(basename "$WORKDIR")"
+        "$PYTHON" -m astroreduce.tiff "$STACK.fits" "$STACK.weight.fits"
         if [[ "$KEEP_RESAMPLED" != 1 ]]; then  # Delete tmp files: the stack is the result
             rm -rf resampled
             echo "resampled frames deleted (keep them: Delete tmp files off)"

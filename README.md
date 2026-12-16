@@ -72,7 +72,10 @@ appended to `<work dir>.log` in the work directory (e.g.
 start and end messages. In the log panel, warnings are orange, errors red and
 finished steps green.
 The file browser lists every file; clicking a FITS image opens it, clicking a
-text file (`.head`, `quality.txt`, the log, `config.yaml`, …) shows it.
+text file (`.head`, `quality.txt`, the log, `config.yaml`, …) shows it,
+clicking an image file (`.png`, `.jpg`, `.gif`, `.bmp`; e.g. SCAMP's check
+plots in `astrometry/`) opens it in a preview window, scaled to fit (resize
+the window to see more).
 Right-click in the file browser: **Inspect header** (of `.ldac` catalogues too), **Copy** / **Paste** (also
 with the Finder), **Rename…**, **Delete…** (to the Trash); cmd/shift-click selects
 several. Deleting or renaming archive frames updates the database to match.
@@ -129,6 +132,14 @@ the WCS:
    telescope WCS (with SCAMP's distortion terms), plus `SEEING` (median stellar
    FWHM, arcsec), `EPSILON` (median ellipticity) and `NSOURCES` (stars,
    CLASS_STAR > 0.8); a table of all frames goes to `astrometry/quality.txt`
+4. **Flux scale**: SCAMP also solves the photometry (`SOLVE_PHOTOM Y`),
+   from the same stars in all frames: `FLXSCALE` is the factor that puts a
+   frame on the others' flux level (transparency, airmass; typically a few
+   percent within a night). SCAMP's values are relative to its zero point
+   (e.g. ~0.017) and are divided by the median of the run's frames per
+   filter, so FLXSCALE is ~1 (SCAMP's own value: `FLXSCRAW`; also in
+   `quality.txt`). This aligns the frames of one night; another night's
+   reference is not tied to this zero point.
 
 The configs (`sex.conf`, `sex.param`, `default.nnw`, `scamp.conf`,
 `swarp.conf`) exist once, in `src/astroreduce/astromatic/`: every run uses
@@ -162,9 +173,36 @@ terminal:
 python -m astroreduce.refcat check --all
 ```
 
+### Select Files
+
+Between Quality Selection and Resampling: which frames the resampling gets.
+
+- By default **the current run**: the nights picked in Selection, reduced by
+  the steps above.
+- **Use Archived**: the runs of the pipeline location that have reduced
+  frames (`<run>/reduced/*.fits`) are listed (name; target, filter, nights,
+  frames; **Refresh** lists them again). Tick one or more: the run then
+  starts at the resampling, directly on their reduced frames, which already
+  have everything the earlier steps made (reduction, weight maps and masks,
+  the SCAMP solution). Overscan to Quality Selection are unticked and greyed
+  out, and so is Selection (target, filter and nights come from the archived
+  runs' `config.yaml`); unticking Use Archived brings them back as they were.
+  Needs **Resampling** ticked.
+  - Of a run with SCAMP-solved frames only those are resampled; a run
+    without any keeps all of them, with the telescope's WCS.
+  - The archived runs are only read: the resampled frames, background and
+    coadd go into the new run. The new run's `config.yaml` names them
+    (`files: {source: archived, runs: [...]}`).
+  - Runs of different filters cannot be combined, nor two runs of the same
+    night (their frames have the same names): select one of them.
+  - With several runs, each run's flux scales are relative to that run's own
+    median. They are made relative to the median of all frames instead, from
+    SCAMP's raw scales (`FLXSCRAW`, all on the same zero point), before they
+    are applied.
+
 ### Resampling, Background and Coadd (SWarp)
 
-After the WCS step the frames go through three tabs, in this order:
+After the WCS step (or Select Files) the frames go through three tabs, in this order:
 
 1. **Resampling**: SWarp (`astromatic/resample.sh`) puts every frame SCAMP
    solved onto one common grid, without stacking:
@@ -174,7 +212,11 @@ After the WCS step the frames go through three tabs, in this order:
    the same size and WCS, so a star sits on the same pixel in every frame
    (outside a frame's own footprint: value 0, weight 0). Frames SCAMP could not solve are left
    out (with the WCS step off, all frames are resampled with the telescope's
-   WCS).
+   WCS). Each resampled frame is multiplied by its **flux scale**
+   (FLXSCALE, see the WCS step) and its weights divided by its square, so
+   transparency differences are gone before the background step and the
+   coadd; the header keeps the factor as `FLXSCAPP` (FLXSCALE is then 1,
+   so SWarp does not scale again when stacking).
    - **RA / Dec**: centre of the grid; empty = the centre of all frames.
    - **Image Size**: in pixels; `auto` = everything the frames cover.
    - **Resampling Method**: LANCZOS3 (default), LANCZOS2/4, BILINEAR, NEAREST.
@@ -199,22 +241,27 @@ After the WCS step the frames go through three tabs, in this order:
    - maskfits opens on the reference: mask the sources, quick export, close.
      This mask only sets the **reference background**: one polynomial
      fitted to the reference's unmasked pixels, once for all frames.
-   - The **background window** fits each frame against the reference:
-     `frame = scale x reference + offset`, the offset a polynomial, fitted to
-     64 x 64 px block medians of all covered pixels
-     (no source mask). The target is in the frame and in the reference
-     alike, so it cancels, and its range of brightness pins down the scale
-     (transparency). The fit starts from a robust (least absolute
-     deviations) fit, so blocks that differ from the reference (a satellite
-     trail on the target) cannot tilt or rescale it before the clipping.
-     The panels show the light, the background that will be
-     subtracted (offset + scale x reference background) and the residual of
-     the fit (light - scale x reference - offset), which is noise wherever the
-     fit holds, on the target too. **Show Clipped Blocks** (M) masks the
-     blocks the clipping rejected (satellites, variable stars, ...).
-   - Subtracted: offset + scale x reference background (`BKGMODE =
-     'relative'`, `BKGSCALE` in the header). Every frame then holds scale x
-     (target + what the reference background leaves): the backgrounds match.
+   - The **background window** fits each frame against the reference: a
+     polynomial (the offset) fitted to the 64 x 64 px block medians of
+     `frame - reference` over all covered pixels (no source mask). The
+     target is in the frame and in the reference alike, so it cancels. There
+     is no separate scale: whatever differs between frame and reference is
+     the polynomial's to take up. The fit starts from a robust (least
+     absolute deviations) fit, so blocks that differ from the reference (a
+     satellite trail on the target) cannot tilt it before the clipping.
+     The panels show, from the top: **light - reference** (the target
+     cancels: what the model is fitted to), the **background model** fitted
+     to it (in the top panel's color cuts, so the same color is the same
+     level) and **light - background**, the frame as it will be once offset +
+     reference background is subtracted. The
+     side panel gives the fit residual (light - reference - model)
+     over all blocks but those the clipping rejected (satellites, variable
+     stars, ...). **Show Mask** (M) applies the source mask drawn on the
+     reference to the top and bottom panels (the frames share its grid).
+   - Subtracted: offset + reference background (`BKGMODE = 'relative'` in
+     the header). Every frame then holds target + what the reference
+     background leaves: the backgrounds match. (Runs before 0.9 also fitted a
+     scale, `BKGSCALE`; their models.yaml still subtracts as it was.)
      Only the absolute level stays as good as the reference background, which
      matters when even the reference has no empty sky.
 
@@ -223,10 +270,20 @@ After the WCS step the frames go through three tabs, in this order:
      (draw, or maskfits' automask), **quick export** (Ctrl+S), close maskfits.
      The mask goes to `background/source_mask.fits` and applies to every
      frame, as they all cover the same grid.
+   - For the source mask (both modes, and Refine Mask) maskfits opens
+     smoothed (Gaussian, sigma 10 px) and in the coolwarm colormap
+     (`maskfits -s 10 -c coolwarm`), so faint extended light (halos, nebulae)
+     stands out and gets masked too.
    - Then the **background window** shows one frame after the other, turned
      by 90° when it is taller than wide so the panels use the screen: the
      light at the top, its background model below and the residual (light -
      model) at the bottom, all three in the same colormap (coolwarm). The
+     model has the light's color cuts, so the same color is the same level
+     in both; the residual is scaled to ±3 times its scatter. The panels
+     are binned with medians and the residual's median is taken over the
+     background pixels: the same statistic as the fit (block medians), so a
+     right model leaves a residual centred on 0 even when the sky is skewed
+     (a bright tail of faint sources: there the mean lies above the median). The
      model is a polynomial fitted to the medians of 64 x 64 px blocks of the
      unmasked pixels with 3-sigma clipping. **Show Mask** (M) shows or hides
      the source mask.
@@ -240,6 +297,27 @@ After the WCS step the frames go through three tabs, in this order:
    frame's +x, counterclockwise, and where that points on the turned
    screen); for higher degrees the slope at the centre. The header gets
    `BKGGRAD` and `BKGANGLE`.
+
+   **Refine Mask** (both modes) opens maskfits again on the image the
+   source mask was drawn on, masked: the reference (in per-frame mode, which
+   has no reference, the first frame) with the mask so far blanked (NaN),
+   as `reference_masked.fits`, so only what is still unmasked shows: mask the
+   sources left over (draw or automask), quick export (Ctrl+S) and close
+   maskfits. The new mask is added to `background/source_mask.fits` (it
+   only adds, nothing is unmasked) and everything that uses the mask is
+   fitted again: per frame the current frame and the frames accepted so far
+   (each keeps its degree), relative the reference's background. Repeat as
+   often as needed. If nothing is exported, the mask stays as it was.
+
+   Under each frame's name the window shows its flux scale (as applied in
+   the resampling), and under the model the frame's own **sky at the
+   centre** in its raw ADU, also written to the header as `BKGSKY`: what is
+   subtracted there divided by the flux scale. In relative mode that is
+   (offset + reference background) / flux scale: the scaled frame is
+   target + scale x sky and the reference target + its sky, so the offset
+   is scale x sky - reference sky. Next to the flux scale it tells haze
+   (sky and flux scale both up) from moonlight (only the sky up). Relative
+   mode without a reference background has no absolute level, so no sky.
 
    In both modes, **Accept** (Return) loads the next frame and **Back**
    (Backspace) the one before. The models go into `background/models.yaml`
@@ -258,6 +336,13 @@ After the WCS step the frames go through three tabs, in this order:
    exactly that grid (no second resampling, no background subtraction) into
    `coadd/<work dir>.fits` plus its weight map `coadd/<work dir>.weight.fits`.
    When the run finishes, the stack opens. Needs **Resampling** ticked too.
+   - Both are also written as **16-bit TIFFs** for Photoshop,
+     `coadd/<work dir>.tif` and `coadd/<work dir>.weight.tif` (grayscale,
+     ZIP compressed): linear from the lowest (level 0) to the highest value
+     (level 65535), nothing clipped or stretched, pixels without data
+     (weight 0) black, oriented as in DS9. The TIFF's image description
+     holds the scaling. For stacks of earlier runs:
+     `python -m astroreduce.tiff coadd/<name>.fits coadd/<name>.weight.fits`.
    - **Combine**: MEDIAN (default), AVERAGE, WEIGHTED, CLIPPED, MIN, MAX, SUM.
 
 Both SWarp steps use `astromatic/swarp.conf`; resampling and coadd in two
@@ -327,6 +412,56 @@ and SWarp use (tab off: no weight maps):
   pixels reached it (`NSATUR`). Stars saturated in every frame get weight 0
   in all of them: in the stack their cores are then empty (value 0, weight
   0) instead of clipped.
+
+### Color Composite (File menu)
+
+Three images, usually coadds of three filters, as one colour image, made
+the way the surveys make theirs: the asinh scheme of Lupton et al. (2004,
+PASP 116, 133; SDSS, astropy's `make_lupton_rgb`), with no hand work. Red is
+the longest wavelength, e.g. S, H, O or i, r, g (`astroreduce.composite`).
+
+- **One grid:** two buttons.
+  - **Load** takes the images pixel for pixel, with no SWarp. Use it for
+    coadds resampled onto the same grid (the same RA, Dec and Image Size in
+    Resampling). They must be the same size. The dialog shows how far apart
+    their pixels are at most, from the WCS: each run's pixel scale is the
+    median of its frames, so such runs differ by a hair (m97 S/H/O: 0.05
+    and 0.3 px at the edges, 0 in the middle).
+  - **Load + Align** puts every image not exactly on the red image's grid
+    (to 0.05 px) onto it with SWarp, with the red image's header as the
+    output header and their weight maps as weights. Use it for coadds on
+    other grids (another size or centre, e.g. auto-sized runs).
+  - On the command line, `--align` does the same.
+- **Sky and noise:** per channel, the sky (3σ-clipped median) is subtracted
+  and the noise σ measured. Small holes (weight 0 inside the coverage, e.g.
+  hot pixels and masked trails) are filled from their 5 × 5 neighbours before
+  any regridding, so they don't show as dots. Pixels where any channel has
+  no data are black.
+- **Balance:**
+  - **Noise** (default): each channel is divided by its σ, so the sky noise
+    is neutral grey. Good for narrow band.
+  - **None**: the channels as they are, for fluxes already on one scale.
+  - Times a **weight** per channel either way.
+- **Stretch:** the intensity I = (R+G+B)/3 is stretched with
+  f(I) = asinh(Q·I/stretch)/Q, and all three channels are multiplied by the
+  same f(I)/I. A pixel's colour is kept at any brightness, and bright stars
+  are scaled down together instead of burning white.
+  - **Black** and **Stretch** are in σ of I. Black −1 keeps the sky noise
+    just visible. Stretch 30 means linear up to about stretch/Q, then
+    logarithmic.
+  - **Q** (8) sets how much the bright end is compressed. White is at
+    I = stretch·sinh(Q)/Q.
+- **The dialog:** the preview follows every setting live, on a binned image
+  (up to 1600 px; the noise looks smoother than at full size). Scroll to
+  zoom (up to 800 %), drag to pan, double-click to fit; once the preview
+  would be blown up, the part on screen is rendered from the full images a
+  moment after you stop, down to single pixels (and again at once when a
+  setting changes). **Save PNG +
+  TIFF…** writes `<name>.png` (8 bit) and `<name>.tif` (16-bit RGB, ZIP, for
+  Photoshop), flipped so north is up as in DS9. The settings are stored in
+  the files' description. The files and settings are remembered.
+- **Command line:**
+  `python -m astroreduce.composite S.fits H.fits O.fits -o m97_SHO --stretch 30 -q 8`.
 
 ### Image preview
 

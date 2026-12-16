@@ -26,6 +26,7 @@ from PySide6.QtCore import QSettings, Qt
 from astropype.logger import log_to_file, logger
 import astroreduce.pipeline as astropype_pipeline
 from astroreduce import archive as database
+from astroreduce import archived
 from astropype.hotpixel import WEIGHT_SUFFIX, mask_summary
 from astroreduce.profile import file_prefix
 
@@ -56,6 +57,7 @@ from .tools import (
     CoaddTab,
     CropTab,
     DarkTab,
+    FilesTab,
     FlatTab,
     MaskTab,
     OverscanTab,
@@ -123,6 +125,11 @@ class MainWindow(QMainWindow):
         open_action = QAction("Open Image...", self)
         open_action.triggered.connect(self._on_open_image)
         file_menu.addAction(open_action)
+
+        composite_action = QAction("Color Composite...", self)
+        composite_action.setToolTip("Three coadds as one colour image (Lupton asinh), PNG + 16-bit TIFF")
+        composite_action.triggered.connect(self._on_color_composite)
+        file_menu.addAction(composite_action)
 
         file_menu.addSeparator()
 
@@ -279,6 +286,7 @@ class MainWindow(QMainWindow):
         self.mask_tab = next(t for t in self.tool_tabs if isinstance(t, MaskTab))
         self.wcs_tab = next(t for t in self.tool_tabs if isinstance(t, WCSTab))
         self.quality_tab = next(t for t in self.tool_tabs if isinstance(t, QualityTab))
+        self.files_tab = next(t for t in self.tool_tabs if isinstance(t, FilesTab))
         self.resampling_tab = next(t for t in self.tool_tabs if isinstance(t, ResamplingTab))
         self.background_tab = next(t for t in self.tool_tabs if isinstance(t, BackgroundTab))
         self.coadd_tab = next(t for t in self.tool_tabs if isinstance(t, CoaddTab))
@@ -294,6 +302,11 @@ class MainWindow(QMainWindow):
         self.run_panel = RunPanel()
         self.run_panel.runClicked.connect(self._on_run_clicked)
         self.run_panel.pauseClicked.connect(self._on_pause_clicked)
+        # Select Files: the archived runs of the pipeline location; Use Archived switches the steps before off
+        self._steps_before_archived: dict = {}
+        self.files_tab.archivedToggled.connect(self._on_archived_toggled)
+        self.run_panel.locationChanged.connect(self.files_tab.set_location)
+        self.files_tab.set_location(self.run_panel.pipeline_location())
 
         steps_title = QLabel("PIPELINE")
         steps_title.setObjectName("panelTitle")
@@ -798,6 +811,62 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- run
 
+    def _on_color_composite(self):
+        """File ▸ Color Composite: one dialog, kept open alongside the main window."""
+        from .widgets.composite_dialog import CompositeDialog
+
+        if getattr(self, "_composite_dialog", None) is None:
+            self._composite_dialog = CompositeDialog(self.run_panel.pipeline_location(), parent=self)
+        self._composite_dialog.show()
+        self._composite_dialog.raise_()
+        self._composite_dialog.activateWindow()
+
+    def _steps_before_resampling(self) -> list:
+        """The tabs of the steps an archived run skips (its frames went through them already)."""
+        return [self.overscan_tab, self.crop_tab, self.bias_tab, self.dark_tab, self.flat_tab,
+                self.mask_tab, self.wcs_tab, self.quality_tab]
+
+    def _on_archived_toggled(self, on: bool):
+        """Use Archived: the steps before the resampling unticked and greyed out (and Selection,
+        whose nights are not used), as they were again without it. Their remembered choice
+        (QSettings) stays: the next session starts with the current run."""
+        for tab in self._steps_before_resampling():
+            check = tab.enabled_check
+            check.blockSignals(True)  # not into QSettings
+            if on:
+                self._steps_before_archived.setdefault(tab, check.isChecked())
+                check.setChecked(False)
+            elif tab in self._steps_before_archived:
+                check.setChecked(self._steps_before_archived.pop(tab))
+            check.blockSignals(False)
+            tab._apply_title_color()
+            tab.setEnabled(not on)
+        self.selection_tab.setEnabled(not on)
+
+    def _archived_selection(self) -> dict | None:
+        """Selection's part of the config for a run on archived runs: their target, filter and
+        nights, and the frames to resample. None (with a status message) if that cannot run."""
+        runs = self.files_tab.archived_runs()
+        if not runs:
+            self.statusBar().showMessage("Use Archived: tick at least one run in Select Files (or untick Use Archived).")
+            return None
+        if not self.resampling_tab.is_active():
+            self.statusBar().showMessage("Use Archived starts at the resampling - tick Resampling too.")
+            return None
+        try:
+            selection = archived.summary(runs)
+            frames, _notes = archived.frames(runs)
+        except archived.ArchiveError as exc:
+            self.statusBar().showMessage(f"Use Archived: {exc}")
+            return None
+        if not selection["object"]:
+            self.statusBar().showMessage(f"Use Archived: no target in {runs[0] / archived.CONFIG_NAME}")
+            return None
+        selection["lights"] = []  # nothing to reduce
+        selection["archived"] = [str(run) for run in runs]
+        selection["archived_frames"] = len(frames)
+        return selection
+
     def _on_run_clicked(self):
         if self._pipeline_run is not None and self._pipeline_run.is_running():
             self.statusBar().showMessage("The pipeline is already running.")
@@ -807,12 +876,19 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Select a pipeline location before running.")
             return
 
-        selection = self.selection_tab.selection()
+        use_archived = self.files_tab.use_archived()
+        if use_archived:
+            selection = self._archived_selection()
+            if selection is None:
+                return
+        else:
+            selection = self.selection_tab.selection()
         object_name = selection["object"]
-        if not object_name or not selection["lights"]:
+        if not use_archived and (not object_name or not selection["lights"]):
             self.statusBar().showMessage("Select a target and at least one night in Selection before running.")
             return
         filter_name = selection["filter"] or "NOFILTER"
+        # (an archived run's frames have their weight maps already: Use Archived turns the Mask tab off)
         hotpixel_mask = self.app_settings.hotpixel_mask if self.mask_tab.use_hotpixels() else None
         if self.mask_tab.use_hotpixels():
             if hotpixel_mask is None:
@@ -867,6 +943,8 @@ class MainWindow(QMainWindow):
             "nights": selection["nights"],
             "database": str(self.selection_tab.database_path or self.db_settings.database_path),
             "lights": selection["lights"],  # the files this run loads
+            # Select Files: the current run (reduced here) or archived runs, whose reduced frames are resampled
+            "files": {"source": "archived", "runs": selection["archived"]} if use_archived else {"source": "current"},
             "camera_profile": str(self.profiles_tab.camera_profile_path)
             if self.profiles_tab.camera_profile_path
             else None,
@@ -913,7 +991,8 @@ class MainWindow(QMainWindow):
         QSettings().setValue(LAST_RUN_KEY, str(pipeline_dir))
         self.file_browser.set_directory(pipeline_dir)
         self._set_running(True)
-        self.statusBar().showMessage(f"Pipeline running -> {pipeline_dir}")
+        source = f" (archived: {selection['archived_frames']} frames of {len(selection['archived'])} runs)" if use_archived else ""
+        self.statusBar().showMessage(f"Pipeline running -> {pipeline_dir}{source}")
         run.start()
         self._update_lamp()
 

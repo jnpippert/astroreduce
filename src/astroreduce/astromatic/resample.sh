@@ -12,11 +12,13 @@
 #
 # Usage: resample.sh [--configs DIR] [--outdir DIR] [--nthreads N] [--python PY]
 #                    [--center RA,DEC] [--size W,H] [--resampling TYPE]
-#                    file1.fits [file2.fits ...]
+#                    [--renormalize-flux] file1.fits [file2.fits ...]
 #   --python      interpreter with astroreduce (default: $ASTROPYPE_PYTHON or python3)
 #   --center      e.g. 21:29:58.3,+12:10:01 (default: the centre of all frames)
 #   --size        grid size in pixels (default: everything the frames cover)
 #   --resampling  NEAREST, BILINEAR, LANCZOS2, LANCZOS3, LANCZOS4 (default: swarp.conf)
+#   --renormalize-flux  frames of several runs: flux scales from SCAMP's raw
+#                 FLXSCRAW, relative to the median of all frames
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,12 +30,13 @@ SIZE=""
 RESAMPLING=""
 PYTHON="${ASTROPYPE_PYTHON:-python3}"
 FILES=()
+FLUX_OPTIONS=()
 
 # SWarp may live outside a GUI app's PATH
 export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
 
 help() {
-    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -47,6 +50,7 @@ while [[ $# -gt 0 ]]; do
         --size) SIZE="$2"; shift 2 ;;
         --resampling) RESAMPLING="$2"; shift 2 ;;
         --python) PYTHON="$2"; shift 2 ;;
+        --renormalize-flux) FLUX_OPTIONS=(--renormalize-flux); shift ;;
         *.weight.fits) shift ;;  # weight maps are found next to their frames
         *.fits) FILES+=("$1"); shift ;;
         *) echo "resample.sh: ignoring argument $1"; shift ;;
@@ -121,7 +125,7 @@ if ! grep -q '^END' "$OUTDIR/grid.head" 2>/dev/null; then
 fi
 # 2) every frame onto that grid (grid.head is the header of grid.fits), not stacked
 echo "~~~~~~~~~~ SWarp: ${#INPUTS[@]} frames -> $OUTDIR/*.resamp.fits, using ${NTHREADS} thread(s) (0 = all)"
-swarp_run -COMBINE N -DELETE_TMPFILES N -COPY_KEYWORDS OBJECT,FILTER,TELESCOP,INSTRUME,DATE-OBS,EGAIN \
+swarp_run -COMBINE N -DELETE_TMPFILES N -COPY_KEYWORDS OBJECT,FILTER,TELESCOP,INSTRUME,DATE-OBS,EGAIN,FLXSCRAW \
     "${OPTIONS[@]}"
 STATUS=$?
 rm -f "$OUTDIR/grid.fits" "$OUTDIR/grid.weight.fits"
@@ -135,7 +139,8 @@ if [[ $STATUS -ne 0 ]] || [[ $MISSING -eq ${#INPUTS[@]} ]]; then
     exit 1
 fi
 # SWarp cuts each to its own footprint: into the whole grid, all alike
-"$PYTHON" -m astroreduce.resampling --grid "$OUTDIR/grid.head" "$OUTDIR"/*.resamp.fits || {
+"$PYTHON" -m astroreduce.resampling --grid "$OUTDIR/grid.head" ${FLUX_OPTIONS[@]+"${FLUX_OPTIONS[@]}"} \
+    "$OUTDIR"/*.resamp.fits || {
     echo "ERROR resample.sh: could not put the resampled frames onto the grid"
     exit 1
 }

@@ -220,3 +220,36 @@ def test_browser_and_viewer_messages_go_to_the_status_bar(qtbot, tmp_path, qapp,
     assert win.statusBar().currentMessage() == "Renamed a.fits -> c.fits"
     console = win.console_widget.toPlainText()[len(console_before):]
     assert "a.fits" not in console and "b.fits" not in console and "missing" not in console
+
+
+def test_png_opens_in_a_preview_window(qtbot, tmp_path):
+    from PySide6.QtGui import QColor, QImage
+
+    folder = tmp_path / "astrometry"
+    folder.mkdir()
+    image = QImage(400, 200, QImage.Format_RGB32)
+    image.fill(QColor("orange"))
+    assert image.save(str(folder / "distort_1.png"))
+    (folder / "broken.png").write_bytes(b"not a png")
+    widget = FileBrowserWidget(folder)
+    qtbot.addWidget(widget)
+    opened = []
+    widget.fileActivated.connect(opened.append)
+    items = {widget.list_widget.item(i).text(): widget.list_widget.item(i) for i in range(widget.list_widget.count())}
+    widget._on_item_clicked(items["distort_1.png"])
+    assert opened == []  # not the FITS viewer
+    (dialog,) = widget._image_dialogs
+    qtbot.waitExposed(dialog)
+    assert dialog.isVisible() and dialog.windowTitle() == "Image · distort_1.png"
+    assert dialog.status_label.text() == "400 x 200 px"
+    shown = dialog.image_label.pixmap()
+    assert not shown.isNull() and abs(shown.width() / shown.height() - 2.0) < 0.05  # scaled, aspect kept
+    dialog.resize(300, 400)
+    qtbot.waitUntil(lambda: dialog.image_label.pixmap().width() <= dialog.image_label.width())
+    assert abs(dialog.image_label.pixmap().width() / dialog.image_label.pixmap().height() - 2.0) < 0.05
+
+    widget._on_item_clicked(items["broken.png"])
+    broken = widget._image_dialogs[-1]
+    assert broken.status_label.text() == "cannot read the image" and len(widget._image_dialogs) == 2
+    for d in widget._image_dialogs:
+        d.close()

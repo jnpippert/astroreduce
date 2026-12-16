@@ -2,7 +2,8 @@
 (not a recursive/expandable tree), with '.' and '..' at the top for navigation.
 All files except hidden ones are listed; clicking a FITS image opens it in
 the viewer, clicking a text file (.head, .txt, .log, .yaml, ...) shows it,
-clicking '.' re-reads the directory. Right-click: Inspect header, Copy, Paste,
+clicking an image file (.png, .jpg, ...; e.g. SCAMP's check plots) opens it in
+a preview window, clicking '.' re-reads the directory. Right-click: Inspect header, Copy, Paste,
 Rename, Delete (to the Trash); several entries can be selected (cmd/shift).
 Copy also puts the files on the system clipboard, so they paste in the Finder. The Work and Master buttons ask the
 window to show the run's work directory or the master-file directory (it
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
 from .. import files
 from .delete_dialog import DeleteDialog
 from .header_dialog import FITS_SUFFIXES, TEXT_SUFFIXES, CATALOG_SUFFIXES, HeaderDialog
+from .image_dialog import IMAGE_SUFFIXES, ImageDialog
 
 
 
@@ -74,6 +76,7 @@ class FileBrowserWidget(QFrame):
         self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self._context_menu)
         self._header_dialogs = []
+        self._image_dialogs = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 10)
@@ -138,6 +141,8 @@ class FileBrowserWidget(QFrame):
             self.fileActivated.emit(str(path))
         elif suffix in TEXT_SUFFIXES:
             self.show_text(path)
+        elif suffix in IMAGE_SUFFIXES:
+            self.show_image(path)
 
     # ----------------------------------------------------------- context menu
 
@@ -184,6 +189,14 @@ class FileBrowserWidget(QFrame):
 
     def show_text(self, path: Path) -> HeaderDialog:
         return self.inspect_header(path, text=True)
+
+    def show_image(self, path: Path) -> ImageDialog:
+        """An image file (PNG, ...) in a preview window of its own."""
+        dialog = ImageDialog(path, self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.show()
+        self._image_dialogs = [d for d in self._image_dialogs if d.isVisible()] + [dialog]
+        return dialog
 
     def inspect_header(self, path: Path, text: bool = False) -> HeaderDialog:
         dialog = HeaderDialog(path, self, text=text)

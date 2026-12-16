@@ -74,3 +74,36 @@ def test_command_line(tmp_path, grid):
     bad = tmp_path / "d.resamp.fits"
     fits.writeto(bad, np.ones((10, 20), dtype=np.float32), header(20, 10, 10.2, 5.5))
     assert run("--grid", tmp_path / "grid.head", bad).returncode == 1
+
+
+def test_flux_scale_applied_to_pixels_and_weights(tmp_path, grid):
+    """SWarp only copies FLXSCALE when resampling (-COMBINE N): the pixels get it here, the weights 1 / scale^2,
+    as SWarp would when stacking; FLXSCALE is then 1, so the coadd does not scale again."""
+    frame = tmp_path / "s.resamp.fits"
+    h = header(50, 40, 25.5, 20.5)
+    h["FLXSCALE"], h["FLXSCRAW"] = 1.25, 0.0207
+    fits.writeto(frame, np.full((40, 50), 100.0, dtype=np.float32), h)
+    fits.writeto(tmp_path / "s.resamp.weight.fits", np.full((40, 50), 2.0, dtype=np.float32), h)
+    assert resampling.apply_flux_scale(frame) == 1.25
+    data, out = fits.getdata(frame, header=True)
+    weight, wout = fits.getdata(tmp_path / "s.resamp.weight.fits", header=True)
+    assert np.allclose(data, 125.0) and np.allclose(weight, 2.0 / 1.25 ** 2)
+    assert out["FLXSCALE"] == 1.0 and out["FLXSCAPP"] == 1.25 and wout["FLXSCALE"] == 1.0
+    assert resampling.apply_flux_scale(frame) is None and np.allclose(fits.getdata(frame), 125.0)  # once only
+
+    plain = tmp_path / "p.resamp.fits"
+    fits.writeto(plain, np.ones((40, 50), dtype=np.float32), header(50, 40, 25.5, 20.5))
+    assert resampling.apply_flux_scale(plain) is None and "FLXSCAPP" not in fits.getheader(plain)
+
+
+def test_command_line_applies_the_flux_scale(tmp_path, grid):
+    (tmp_path / "grid.head").write_text(grid.tostring(sep="\n", endcard=True, padding=False))
+    for name, scale in (("a", 0.98), ("b", 1.02)):
+        h = header(20, 10, 10.5, 5.5)
+        h["FLXSCALE"] = scale
+        fits.writeto(tmp_path / f"{name}.resamp.fits", np.ones((10, 20), dtype=np.float32), h)
+    result = subprocess.run([sys.executable, "-m", "astroreduce.resampling", "--grid", str(tmp_path / "grid.head"),
+                             str(tmp_path / "a.resamp.fits"), str(tmp_path / "b.resamp.fits")],
+                            capture_output=True, text=True)
+    assert result.returncode == 0 and "flux scale (SCAMP) applied to 2 frames: 0.980 .. 1.020" in result.stdout
+    assert fits.getdata(tmp_path / "b.resamp.fits").max() == pytest.approx(1.02)

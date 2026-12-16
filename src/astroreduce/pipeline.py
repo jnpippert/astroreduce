@@ -503,7 +503,8 @@ def shell_settings(config: dict, python: str | None = None) -> str:
     NPROC, SOLVE_WCS, REF_SERVER, REFCAT_DIR, RESAMPLE, RESAMPLE_ARGS (array),
     BACKGROUND, BACKGROUND_MODE, BACKGROUND_REFERENCE, BACKGROUND_REUSE_MASK, COADD, COADD_ARGS (array),
     KEEP_RESAMPLED,
-    MASK_SATELLITES, MASKFITS and RUN_LABEL.
+    MASK_SATELLITES, MASKFITS, RUN_LABEL, ARCHIVED, ARCHIVED_FRAMES (array),
+    ARCHIVED_NOTES (array) and RENORMALIZE_FLUX.
 
     Config keys: ``nproc``, ``wcs`` (the WCS tab: ``{"enabled", "server"}``
     or a bool; default off), ``refcat_dir``, ``resampling`` (the Resampling
@@ -519,7 +520,11 @@ def shell_settings(config: dict, python: str | None = None) -> str:
     meant the stack: then it follows ``resampling``), ``delete_tmp`` (False
     keeps the resampled frames after the coadd) and ``mask`` (the Mask tab:
     ``{"enabled", "satellites", "maskfits"}``; maskfits = the program to
-    run, default ``maskfits``).
+    run, default ``maskfits``), ``files`` (the Select Files tab:
+    ``{"source": "current"}``, or ``{"source": "archived", "runs": [...]}``:
+    the reduced frames of those run directories are resampled, every step
+    before is skipped; with frames of several runs, their flux scales are
+    made relative to the median of them all, from SCAMP's raw FLXSCRAW).
     """
     from .refcat import DEFAULT_REFCAT_DIR, DEFAULT_SERVER
 
@@ -533,6 +538,15 @@ def shell_settings(config: dict, python: str | None = None) -> str:
         coadd = {"enabled": resampling.get("enabled"), "combine": resampling.get("combine")}
     exptime = f"{config.get('exptime')}s" if config.get("exptime") is not None else ""
     label = " ".join(str(x) for x in (config.get("object"), config.get("filter"), exptime) if x)
+    runs = archived_runs(config)
+    frames, notes = [], []
+    if runs:
+        from .archived import ArchiveError, frames as archived_frames
+
+        try:
+            frames, notes = archived_frames(runs)
+        except ArchiveError as exc:
+            raise PipelineError(f"archived runs: {exc}") from exc
     values = {
         "NPROC": int(config.get("nproc") or default_nproc()),
         "SOLVE_WCS": 1 if wcs.get("enabled") else 0,
@@ -548,10 +562,14 @@ def shell_settings(config: dict, python: str | None = None) -> str:
         "MASK_SATELLITES": 1 if mask_satellites(config) else 0,
         "MASKFITS": (config.get("mask") or {}).get("maskfits") or "maskfits",
         "RUN_LABEL": label or "-",
+        "ARCHIVED": 1 if runs else 0,
+        "RENORMALIZE_FLUX": 1 if len(runs) > 1 else 0,
     }
     lines = [f"{key}={shlex.quote(str(value))}" for key, value in values.items()]
     lines.append(f"RESAMPLE_ARGS=({' '.join(shlex.quote(a) for a in _resample_args(resampling))})")
     lines.append(f"COADD_ARGS=({' '.join(shlex.quote(a) for a in _coadd_args(coadd))})")
+    lines.append(f"ARCHIVED_FRAMES=({' '.join(shlex.quote(str(f)) for f in frames)})")
+    lines.append(f"ARCHIVED_NOTES=({' '.join(shlex.quote(n) for n in notes)})")
     return "\n".join(lines)
 
 
@@ -568,6 +586,15 @@ def background_mode(background: dict) -> str:
     if mode not in MODES:
         raise PipelineError(f"background mode {mode!r}: must be one of {', '.join(MODES)}")
     return mode
+
+
+def archived_runs(config: dict) -> list:
+    """The run directories whose reduced frames this run resamples (the
+    Select Files tab, Use Archived); empty for a run on its own frames."""
+    files = config.get("files") or {}
+    if not isinstance(files, dict) or files.get("source") != "archived":
+        return []
+    return [Path(run).expanduser() for run in files.get("runs") or []]
 
 
 def _step(config: dict, key: str) -> dict:

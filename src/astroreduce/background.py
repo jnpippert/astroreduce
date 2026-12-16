@@ -19,7 +19,10 @@ The Background step of the pipeline (between Resampling and Coadd), on
    order 1 a linear gradient (in any direction: c1 x + c2 y), orders 2 to
    ``MAX_ORDER`` all terms x^i y^j with i + j up to the order (curved
    backgrounds). The accepted models go into
-   ``background/models.yaml``.
+   ``background/models.yaml``. **Refine Mask** there opens maskfits again
+   on the masked image with the mask so far blanked (``refine_image``); what
+   is masked then is added to the source mask (``merge_masks``) and the
+   frames are fitted again.
 3. **subtract**: each frame's model is subtracted from it (where its weight
    is > 0), in place; ``BKGSUB = T`` in the header keeps a rerun from
    subtracting it twice.
@@ -35,17 +38,17 @@ frame: the frames are matched to each other, not to empty sky.
    each other.
 2. **source mask** as above, but drawn on the reference: it only serves the
    reference's own background (step 4).
-3. **fit**: every frame's block medians against the reference's, over the
-   same pixels (no source mask): ``frame = scale * reference + offset``,
-   offset a polynomial of the chosen order. The target is in the frame and
-   in the reference alike, so it cancels instead of spoiling the fit, and its
-   range of brightness pins down the scale (transparency); clipped blocks
-   are what differs (satellites, variable stars).
+3. **fit**: a polynomial of the chosen order (the offset) fitted to the
+   block medians of ``frame - reference``, over all covered pixels (no
+   source mask). The target is in the frame and in the reference alike, so
+   it cancels instead of spoiling the fit; there is no separate scale, the
+   polynomial takes up whatever differs. Clipped blocks are what does not
+   fit (satellites, variable stars).
 4. **reference background**: one polynomial fitted to the reference's
    background pixels (source mask 1), once for all frames.
-5. **subtract**: ``offset + scale * reference background`` (still a
-   polynomial) from each frame: every frame then holds ``scale * (target +
-   what is left of the reference's background)``, backgrounds matched.
+5. **subtract**: ``offset + reference background`` (still a polynomial)
+   from each frame: every frame then holds ``target + what is left of the
+   reference's background``, backgrounds matched.
 
 The model uses coordinates relative to the frame centre, scaled to -1..1 at
 the edges: coefficient 0 is the level at the centre, coefficients 1 and 2 (a
@@ -59,7 +62,7 @@ Command line (what pipeline.sh runs)::
     python -m astroreduce.background mask --out background/source_mask.fits background/reference.fits
     python -m astroreduce.background fit --models background/models.yaml \\
         [--mask background/source_mask.fits] [--reference background/reference.fits] [--auto] \\
-        resampled/*.resamp.fits
+        [--maskfits maskfits] resampled/*.resamp.fits
     python -m astroreduce.background subtract --models background/models.yaml resampled/*.resamp.fits
 
 ``fit`` without ``--reference`` fits per frame (the source mask then drawn
@@ -91,7 +94,7 @@ from .masking import find_mask
 __all__ = [
     "BLOCK", "ORDERS", "MAX_ORDER", "MODES", "AUTO_ENV", "SUBTRACTED_KEY", "BackgroundModel", "Blocks", "source_mask_for",
     "coverage", "background_pixels", "binned", "block_medians", "fit", "fit_relative", "combined", "evaluate",
-    "build_reference", "check_grid", "load_reference", "relative_blocks", "load_models", "load_reference_background",
+    "build_reference", "check_grid", "load_reference", "sky_level", "applied_flux_scale", "SKY_KEY", "refine_image", "merge_masks", "relative_blocks", "load_models", "load_reference_background",
     "save_models", "subtract", "resampled_frames", "main",
 ]
 
@@ -107,6 +110,8 @@ REFERENCE_ROWS = 256  # rows of all frames read at once for the median reference
 GRID_KEYS = ("NAXIS1", "NAXIS2", "CRPIX1", "CRPIX2", "CRVAL1", "CRVAL2", "CD1_1", "CD1_2", "CD2_1", "CD2_2")
 AUTO_ENV = "ASTROREDUCE_BACKGROUND_AUTO"  # 1: fit accepts every frame without the window
 SUBTRACTED_KEY = "BKGSUB"  # header key: the background model is subtracted
+SKY_KEY = "BKGSKY"  # header key: the sky at the frame centre, in the raw frame's ADU
+FLUX_APPLIED_KEY = "FLXSCAPP"  # the flux scale the resampling applied (astroreduce.resampling)
 RESAMPLED_SUFFIX = ".resamp.fits"
 
 
@@ -127,7 +132,8 @@ class BackgroundModel:
     scale: tuple[float, float]
     rms: float = float("nan")  # clipped scatter of the block medians about the model
     nblocks: int = 0  # blocks the fit used
-    # relative mode: the frame is ref_scale * reference + this polynomial (its offset to the reference)
+    # relative mode: frame = reference + this polynomial (its offset to the reference); ref_scale is 1
+    # (runs before 0.9 also fitted a scale: frame = ref_scale * reference + polynomial)
     ref_scale: float | None = None
 
     @property
@@ -159,8 +165,9 @@ class BackgroundModel:
                      f"towards {angle:.0f} deg (0 = +x, counterclockwise)")  # ASCII: it goes into FITS HISTORY
         if self.order >= 2:
             text += f", {len(self.coefficients) - 3} higher terms"
-        if self.relative:
-            text = f"scale {self.ref_scale:.4f} x reference + offset {text}"
+        if self.relative:  # models of runs before 0.9 may have a scale
+            text = ("reference" if self.ref_scale == 1 else f"scale {self.ref_scale:.4f} x reference") \
+                + f" + offset {text}"
         return text
 
     def to_dict(self) -> dict:
@@ -257,16 +264,52 @@ def background_pixels(frame, source_mask: Path | None = None) -> tuple[np.ndarra
 
 
 def binned(data: np.ndarray, keep: np.ndarray, step: int) -> np.ndarray:
-    """Mean of the kept pixels in step x step bins (NaN where less than half
-    are kept): a small view of a frame with its sources masked."""
+    """Median of the kept pixels in step x step bins (NaN where less than
+    half are kept): a small view of a frame with its sources masked. Medians,
+    like the fit's block medians: a skewed sky (a bright tail of faint
+    sources, low counts) pulls bin means above the sky the fit finds, so a
+    right model would leave a residual of means off zero."""
     ny, nx = data.shape
     by, bx = ny // step, nx // step
-    cut = np.where(keep, data, np.nan)[: by * step, : bx * step].reshape(by, step, bx, step)
-    counts = np.isfinite(cut).sum(axis=(1, 3))
-    with np.errstate(invalid="ignore"):
-        means = np.nansum(cut, axis=(1, 3)) / counts
-    means[counts < step * step / 2] = np.nan
-    return means.astype(np.float32)
+    cut = np.where(keep, data, np.nan)[: by * step, : bx * step].astype(np.float32, copy=False)
+    cut = np.sort(cut.reshape(by, step, bx, step).swapaxes(1, 2).reshape(by, bx, step * step), axis=2)  # NaNs last
+    counts = np.isfinite(cut).sum(axis=2)
+    low = np.take_along_axis(cut, np.maximum((counts - 1) // 2, 0)[..., None], 2)[..., 0]
+    high = np.take_along_axis(cut, np.maximum(counts // 2, 0)[..., None], 2)[..., 0]
+    medians = (low + high) / 2
+    medians[counts < step * step / 2] = np.nan
+    return medians.astype(np.float32)
+
+
+SAMPLE_POINTS = 1_000_000  # pixels kept for the window's residual median
+# maskfits options for drawing the source mask (pipeline.sh and Refine Mask): Gaussian smoothing of
+# sigma 10 px and the coolwarm colormap, so faint extended light (halos, nebulae) stands out
+SOURCE_MASK_MASKFITS_ARGS = ("-s", "10", "-c", "coolwarm")
+
+
+def pixel_sample(values: np.ndarray, keep: np.ndarray, points: int = SAMPLE_POINTS) -> tuple:
+    """(x, y, value) of an even sample (every n-th) of the kept pixels, at
+    most `points`: enough for a residual median without the full frame."""
+    index = np.flatnonzero(keep & np.isfinite(values))
+    if index.size > points:
+        index = index[:: math.ceil(index.size / points)]
+    ny, nx = values.shape
+    return (index % nx).astype(np.float32), (index // nx).astype(np.float32), values.ravel()[index].astype(np.float32)
+
+
+def residual_median(model: BackgroundModel, sample: tuple) -> float:
+    """Median of (pixel - model) over a pixel_sample: the same robust
+    statistic the fit uses (block medians), unlike the mean of a display bin,
+    which a skewed sky (faint sources, a bright tail) pulls up."""
+    x, y, values = sample
+    if values.size == 0:
+        return float("nan")
+    u = (x - np.float32(model.center[0])) / np.float32(model.scale[0])
+    v = (y - np.float32(model.center[1])) / np.float32(model.scale[1])
+    residual = values.astype(np.float32).copy()
+    for (i, j), c in zip(terms(model.order), model.coefficients):  # term by term: no n x terms matrix
+        residual -= np.float32(c) * u**i * v**j
+    return float(np.median(residual))
 
 
 # ------------------------------------------------------------------- fit
@@ -379,11 +422,10 @@ def fit(blocks: Blocks, order: int, kappa: float = KAPPA, iterations: int = 10) 
 
 def fit_relative(blocks: Blocks, order: int, kappa: float = KAPPA, iterations: int = 10) -> BackgroundModel:
     """
-    A frame against the reference: block medians ``frame = s * reference +
-    offset``, the offset a polynomial of `order`, with the clipping of `fit`.
-    The model's polynomial is the offset, ``ref_scale`` the scale s. A
-    reference without structure (all blocks alike) cannot tell the scale
-    from the offset: then s = 1 (also with no block to spare for it).
+    A frame against the reference: the polynomial of `order` fitted to the
+    block medians of ``frame - reference``, with the clipping of `fit`. The
+    model is that offset (``ref_scale`` 1: no separate scale, whatever
+    differs between frame and reference is the polynomial's to take up).
     """
     if blocks.reference is None:
         raise ValueError("the blocks have no reference medians")
@@ -391,22 +433,31 @@ def fit_relative(blocks: Blocks, order: int, kappa: float = KAPPA, iterations: i
     if len(blocks.values) < len(terms(order)):
         raise ValueError(f"only {len(blocks.values)} blocks: too few for {ORDERS.get(order, order)}")
     design = _design(blocks.x, blocks.y, order, center, scale)
-    ref = blocks.reference
-    middle = float(np.median(ref))
-    spread = 1.4826 * float(np.median(np.abs(ref - middle)))
-    # a scale needs a reference with structure, and one block more than the polynomial
-    if spread > 1e-6 * max(1.0, abs(middle)) and len(blocks.values) > len(terms(order)):
-        # the reference about its median: its column then hardly overlaps the constant one
-        coefficients, used, rms = _clipped_lstsq(np.column_stack([design, ref - middle]), blocks.values, kappa,
-                                                 iterations)
-        s = float(coefficients[-1])
-        coefficients = coefficients[:-1].copy()
-        coefficients[0] -= s * middle
-    else:
-        s = 1.0
-        coefficients, used, rms = _clipped_lstsq(design, blocks.values - ref, kappa, iterations)
+    coefficients, used, rms = _clipped_lstsq(design, blocks.values - blocks.reference, kappa, iterations)
     blocks.used = used
-    return BackgroundModel(order, [float(c) for c in coefficients], center, scale, rms, int(used.sum()), s)
+    return BackgroundModel(order, [float(c) for c in coefficients], center, scale, rms, int(used.sum()), 1.0)
+
+
+def applied_flux_scale(header) -> float:
+    """The flux scale the resampling multiplied the frame by (1 if none)."""
+    scale = header.get(FLUX_APPLIED_KEY, 1.0)
+    return float(scale) if isinstance(scale, (int, float)) and scale > 0 else 1.0
+
+
+def sky_level(model: BackgroundModel, reference_background: BackgroundModel | None = None,
+              flux_scale: float = 1.0) -> float | None:
+    """
+    The sky at the frame centre in the raw frame's ADU: the level of what is
+    subtracted (per frame the model; relative ``offset + reference
+    background``) divided by the flux scale the resampling applied. With
+    the flux scale s, the scaled frame is ``target + s * sky`` and the
+    reference ``target + sky_ref``: the offset is ``s * sky - sky_ref``, so
+    ``sky = (offset + sky_ref) / s``. None for a relative model without a
+    reference background (the offset alone has no absolute level).
+    """
+    if model.relative and reference_background is None:
+        return None
+    return combined(model, reference_background).level / flux_scale
 
 
 def combined(model: BackgroundModel, reference_background: BackgroundModel | None) -> BackgroundModel:
@@ -464,7 +515,8 @@ def build_reference(frames: list, out, rows: int = REFERENCE_ROWS) -> Path:
                              "(resampled before astroreduce 0.2.1?) - run the resampling again")
     reference = _median(frames, shape, rows)
     header = headers[0].copy()
-    for key in (SUBTRACTED_KEY, "BKGORDER", "BKGRMS", "BKGMODE", "BKGSCALE", "BKGGRAD", "BKGANGLE", "BZERO", "BSCALE"):
+    for key in (SUBTRACTED_KEY, "BKGORDER", "BKGRMS", "BKGMODE", "BKGSCALE", "BKGGRAD", "BKGANGLE", SKY_KEY, "BZERO",
+                "BSCALE"):
         header.remove(key, ignore_missing=True, remove_all=True)
     header["NCOMBINE"] = (len(frames), "resampled frames in the median")
     header["HISTORY"] = f"astroreduce background reference: median of {len(frames)} resampled frames"
@@ -565,7 +617,7 @@ def subtract(frames: list, models: dict[str, BackgroundModel],
              reference_background: BackgroundModel | None = None) -> int:
     """Every frame's model subtracted from it in place (where its weight is
     > 0); frames already subtracted or without a model are left as they are.
-    Relative models: their offset plus scale x `reference_background`
+    Relative models: their offset plus `reference_background`
     (`combined`). Returns how many were subtracted."""
     done = 0
     for frame in map(Path, frames):
@@ -594,15 +646,19 @@ def subtract(frames: list, models: dict[str, BackgroundModel],
             for k, c in enumerate(model.coefficients):
                 header[f"BKGC{k}"] = (c, "background polynomial coefficient")
             header["BKGRMS"] = (model.rms, "scatter of the block medians about the model")
+            sky = sky_level(fitted, reference_background, applied_flux_scale(header))
+            if sky is not None:
+                header[SKY_KEY] = (sky, "[ADU] sky at the centre, raw frame (/ FLXSCAPP)")
             header["BKGMODE"] = ("relative" if fitted.relative else "frame", "background fitted per frame or relative")
-            if fitted.relative:
+            if fitted.relative and fitted.ref_scale != 1:  # models of runs before 0.9
                 header["BKGSCALE"] = (fitted.ref_scale, "frame / reference scale of the relative fit")
             header["HISTORY"] = f"background subtracted: {model.describe()}"
             if fitted.relative:
                 header["HISTORY"] = f"relative fit: {fitted.describe()}"
         done += 1
         logger.info(f"background: {frame.name} - {model.describe()}"
-                    + (f" (scale {fitted.ref_scale:.4f})" if fitted.relative else ""))
+                    + (f" (scale {fitted.ref_scale:.4f})" if fitted.relative and fitted.ref_scale != 1 else "")
+                    + (f", sky {sky:.2f} ADU at the centre (raw frame)" if sky is not None else ""))
     return done
 
 
@@ -623,6 +679,48 @@ def _take_source_mask(frame: Path, out: Path) -> Path | None:
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(found), out)
     return out
+
+
+def refine_image(image, source_mask, out) -> Path:
+    """For Refine Mask: the image the source mask was drawn on (reference or
+    first frame) with the masked and uncovered pixels NaN, written to `out`.
+    In maskfits only what is still unmasked then shows (and automask works
+    on just that)."""
+    data, keep, header = load_reference(image, source_mask)
+    data[~keep] = np.nan
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    header = header.copy()
+    header["HISTORY"] = "astroreduce Refine Mask: the source mask so far is NaN"
+    fits.writeto(out, data, header, overwrite=True)
+    return out
+
+
+def merge_masks(image, source_mask, new_mask, out) -> int:
+    """The source mask so far (None: nothing masked) and a mask drawn on
+    top of it (maskfits export of `refine_image`, 1 = background) combined:
+    a pixel is background only if both say so. Written to `out` on the grid
+    of `image`; returns the number of pixels newly masked."""
+    header = fits.getheader(image)
+    shape = (int(header["NAXIS2"]), int(header["NAXIS1"]))
+    old = np.ones(shape, bool)
+    if source_mask is not None and Path(source_mask).exists():
+        mask, mask_header = fits.getdata(source_mask, header=True)
+        old = source_mask_for(mask, mask_header, header)
+    new = fits.getdata(new_mask)
+    if new.shape != shape:
+        raise ValueError(f"the refined mask is {new.shape[1]} x {new.shape[0]} px, the image {shape[1]} x {shape[0]}")
+    keep = old & (new > 0)
+    grid = fits.Header()
+    for key in GRID_KEYS + ("CTYPE1", "CTYPE2"):
+        if key in header and not key.startswith("NAXIS"):
+            grid[key] = header[key]
+    grid["OBJECT"] = "MASK"
+    grid["HISTORY"] = "astroreduce source mask (1 = background, 0 = source), refined"
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fits.writeto(out, keep.astype(np.uint8), grid, overwrite=True)
+    return int((old & ~keep).sum())
 
 
 def fit_all(frames: list, order: int, source_mask=None) -> dict[str, BackgroundModel]:
@@ -674,6 +772,7 @@ def main(argv: list | None = None) -> int:
                          help="relative mode: fit every frame against this reference (median of the frames)")
     fitting.add_argument("--ref-order", type=int, default=DEFAULT_ORDER, choices=sorted(ORDERS),
                          help="--auto: order of the reference's background")
+    fitting.add_argument("--maskfits", default="maskfits", help="maskfits command, for Refine Mask in the window")
     sub = commands.add_parser("subtract", help="subtract the models of models.yaml from the frames")
     sub.add_argument("frames", nargs="+", type=Path)
     sub.add_argument("--models", type=Path, required=True)
@@ -712,7 +811,8 @@ def main(argv: list | None = None) -> int:
             else:
                 from .background_window import run_window
 
-                models, reference_background = run_window(frames, mask, args.models, args.reference)
+                models, reference_background, mask = run_window(frames, mask, args.models, args.reference,
+                                                                 maskfits=args.maskfits)
         except ValueError as exc:
             print(f"ERROR background: {exc}")
             return 1

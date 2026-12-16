@@ -41,8 +41,8 @@ NOTES = {
     "relative": (
         "For a target that fills the frame. During the run: maskfits opens on the median of all resampled "
         "frames - mask the sources, quick export (Ctrl+S), close it; what is left sets the background level. "
-        "Then a window fits each frame against that median (scale x median + offset, constant or linear "
-        "gradient), so the target cancels; accept each frame. Offset and background are subtracted from the "
+        "Then a window fits a polynomial (constant, linear gradient or higher degree) to each frame minus "
+        "that median, so the target cancels; accept each frame. Offset and background are subtracted from the "
         "resampled frames before the coadd."
     ),
     "frame": (

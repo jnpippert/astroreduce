@@ -7,6 +7,14 @@ quality keywords measured on the stars of its SExtractor catalogue
 (``astrometry/<name>.ldac``): SEEING, EPSILON and NSOURCES. A table of all frames
 goes to ``astrometry/quality.txt``.
 
+Flux scale: SCAMP's photometric solution (scamp.conf ``SOLVE_PHOTOM Y``) gives
+every frame a FLXSCALE, the factor that brings its fluxes onto one zero
+point (transparency, airmass). SCAMP's values are relative to ``MAGZERO_OUT``
+(e.g. ~0.017): they are divided by the median of the run's frames (per
+photometric instrument, i.e. filter), so FLXSCALE is ~1 and the pixels stay
+in ADU; SCAMP's own value is kept as FLXSCRAW. The resampling applies it to
+the pixels (astroreduce.resampling).
+
 Replaces qhyreduce's update_header.py (+ ldactoasc, awk and gethead)."""
 
 from __future__ import annotations
@@ -24,7 +32,7 @@ from astropype.logger import logger
 
 __all__ = [
     "ASTROMATIC_DIR", "SOLVED_KEY", "is_solved", "read_scamp_head", "apply_wcs", "quality", "write_quality", "solve_headers", "main",
-    "STAR_CLASS",
+    "STAR_CLASS", "FLUX_RAW_KEY", "normalize_flux_scales",
 ]
 
 # configs (sex.conf, sex.param, default.nnw, scamp.conf, swarp.conf) and wcs.sh
@@ -47,8 +55,9 @@ _WCS_KEYS = ("EQUINOX", "EPOCH", "RADESYS", "RADECSYS")
 # the other keywords SCAMP writes (astrometric/photometric fit), from an earlier run
 _SCAMP_KEYS = (
     "FGROUPNO", "ASTIRMS1", "ASTIRMS2", "ASTRRMS1", "ASTRRMS2", "ASTINST",
-    "FLXSCALE", "MAGZEROP", "PHOTIRMS", "PHOTINST", "PHOTLINK",
+    "FLXSCALE", "MAGZEROP", "PHOTIRMS", "PHOTINST", "PHOTLINK", "FLXSCRAW",
 )
+FLUX_RAW_KEY = "FLXSCRAW"  # SCAMP's own FLXSCALE, before normalising to the run's median
 # keywords of a .head that do not belong into a frame's header
 _SKIP_KEYS = ("COMMENT", "HISTORY", "", "END", "EXTNAME")
 _PROGRESS = "##PROGRESS"
@@ -81,10 +90,34 @@ def apply_wcs(header: fits.Header, solution: fits.Header) -> fits.Header:
             continue
         header[card.keyword] = (card.value, card.comment)
     if header.get("FLXSCALE") == 0:  # SCAMP without SOLVE_PHOTOM: "not computed"
-        header["FLXSCALE"] = (1.0, "Flux scale (not solved: SCAMP SOLVE_PHOTOM N)")
+        header["FLXSCALE"] = (1.0, "Flux scale (not solved by SCAMP)")
     header[SOLVED_KEY] = (True, "WCS solved by SExtractor + SCAMP")
     header.add_history("WCS solved by SExtractor + SCAMP (astroreduce)")
     return header
+
+
+def normalize_flux_scales(solutions: dict) -> dict:
+    """SCAMP's FLXSCALE of every solution (name -> .head header) divided by
+    the median of the solutions of the same photometric instrument
+    (PHOTINST): ~1, the frames' fluxes relative to each other. SCAMP's value
+    goes to FLXSCRAW. Not solved (0 or missing, SOLVE_PHOTOM N): left alone
+    (apply_wcs makes it 1). Changes the headers in place; returns name ->
+    normalised scale of those it scaled."""
+    groups: dict = {}
+    for name, solution in solutions.items():
+        raw = solution.get("FLXSCALE")
+        if isinstance(raw, (int, float)) and raw > 0:
+            groups.setdefault(solution.get("PHOTINST", 1), []).append(name)
+    scales = {}
+    for names in groups.values():
+        median = float(np.median([solutions[n]["FLXSCALE"] for n in names]))
+        for name in names:
+            solution = solutions[name]
+            raw = float(solution["FLXSCALE"])
+            solution[FLUX_RAW_KEY] = (raw, "SCAMP flux scale (to MAGZERO_OUT)")
+            scales[name] = raw / median
+            solution["FLXSCALE"] = (scales[name], "SCAMP flux scale / the run's median")
+    return scales
 
 
 def is_solved(file) -> bool:
@@ -129,16 +162,24 @@ def solve_headers(files: list, catalog_dir, progress: bool = False) -> dict:
         ``{"solved": [...], "unsolved": [...], "quality": {name: values}}``
     """
     catalog_dir = Path(catalog_dir)
+    files = [Path(f) for f in files]
+    solutions = {f.name: read_scamp_head(catalog_dir / f"{f.stem}.head") for f in files
+                 if (catalog_dir / f"{f.stem}.head").exists()}
+    scales = normalize_flux_scales(solutions)
+    if scales:
+        values = np.array(list(scales.values()))
+        logger.info(f"flux scale (SCAMP, relative to the median) of {len(values)} frames: "
+                    f"{values.min():.3f} .. {values.max():.3f}")
     solved, unsolved, table = [], [], {}
-    for i, file in enumerate(map(Path, files), start=1):
+    for i, file in enumerate(files, start=1):
         if progress:
             print(f"{_PROGRESS} {i} {len(files)} WCS header {file.name}", flush=True)
         head = catalog_dir / f"{file.stem}.head"
         ldac = catalog_dir / f"{file.stem}.ldac"
         with fits.open(file, mode="update") as hdul:
             header = hdul[0].header
-            if head.exists():
-                solution = read_scamp_head(head)
+            if file.name in solutions:
+                solution = solutions[file.name]
                 apply_wcs(header, solution)
                 solved.append(file)
                 rms = [solution.get(k) for k in ("ASTRRMS1", "ASTRRMS2")]
@@ -154,7 +195,7 @@ def solve_headers(files: list, catalog_dir, progress: bool = False) -> dict:
             if ldac.exists():
                 values = quality(ldac)
                 write_quality(header, values)
-                table[file.name] = values
+                table[file.name] = {**values, "FLXSCALE": float(header.get("FLXSCALE", 1.0))}
     _write_table(catalog_dir / "quality.txt", table)
     return {"solved": solved, "unsolved": unsolved, "quality": table}
 
@@ -163,9 +204,10 @@ def _write_table(path: Path, table: dict):
     if not table:
         return
     width = max(len(name) for name in table)
-    lines = [f"{'FILE':<{width}}  {'SEEING':>7}  {'EPSILON':>7}  {'NSOURCES':>8}"]
+    lines = [f"{'FILE':<{width}}  {'SEEING':>7}  {'EPSILON':>7}  {'NSOURCES':>8}  {'FLXSCALE':>8}"]
     for name, v in table.items():
-        lines.append(f"{name:<{width}}  {v['SEEING']:7.2f}  {v['EPSILON']:7.3f}  {v['NSOURCES']:8d}")
+        lines.append(f"{name:<{width}}  {v['SEEING']:7.2f}  {v['EPSILON']:7.3f}  {v['NSOURCES']:8d}"
+                     f"  {v.get('FLXSCALE', 1.0):8.4f}")
     path.write_text("\n".join(lines) + "\n")
 
 

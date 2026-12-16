@@ -374,6 +374,20 @@ QListWidget::item:selected, QTreeView::item:selected {{
     background-color: {ORANGE};
     color: {BG_DEEP};
 }}
+/* tick boxes of list rows: drawn like QCheckBox, also on a selected (orange) row */
+QListWidget::indicator, QListView::indicator {{
+    width: 11px;
+    height: 11px;
+    border: 1px solid {BORDER_LIGHT};
+    background: {BG_DEEP};
+}}
+QListWidget::indicator:checked, QListView::indicator:checked {{
+    background: {GO};
+    border: 1px solid {GO};
+}}
+QListWidget::indicator:selected, QListView::indicator:selected {{
+    border: 1px solid {BG_DEEP};
+}}
 
 QTableView {{
     background-color: {BG_DEEP};

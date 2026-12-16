@@ -31,6 +31,7 @@ LOCATION_KEY = "pipeline/location"
 class RunPanel(QFrame):
     runClicked = Signal()
     pauseClicked = Signal()  # pause / resume a running pipeline
+    locationChanged = Signal(object)  # the pipeline location (Path)
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
@@ -119,6 +120,7 @@ class RunPanel(QFrame):
         """Show `path` and remember it for the next session."""
         self.location_edit.setText(str(path))
         self._settings.setValue(LOCATION_KEY, str(path))
+        self.locationChanged.emit(Path(path))
 
     def pipeline_location(self) -> Path | None:
         text = self.location_edit.text().strip()
